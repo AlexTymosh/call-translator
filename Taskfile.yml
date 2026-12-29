@@ -1,0 +1,26 @@
+version: "3"
+
+tasks:
+  lint:
+    desc: "Ruff: lint code"
+    cmds:
+      - uv run ruff check scripts tests
+
+  format:
+    desc: "Ruff: auto-format code"
+    cmds:
+      - uv run ruff format scripts tests
+
+  format:check:
+    desc: "Ruff: check formatting without changes"
+    cmds:
+      - uv run ruff format --check scripts tests
+
+  test:
+    desc: "Pytest: unit tests"
+    cmds:
+      - uv run pytest -q
+
+  ci:
+    desc: "Run all CI checks: lint, format check, tests"
+    deps: [lint, format:check, test]

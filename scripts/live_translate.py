@@ -4,14 +4,20 @@ Pipeline: system audio (WASAPI loopback via Phone Link) -> Deepgram streaming
 STT (WebSocket) -> OpenAI translation EN->RU (Responses API) -> always-on-top
 subtitle window with large Russian text.
 
-Error handling: every failure (auth, quota/budget, deprecated model, network,
-WebSocket drops, missing audio) is mapped to a clear Russian message shown in
-the UI status bar and written to the log file.
+Features:
+- Modern dark always-on-top window with logo, status bar, audio level meter.
+- Pause/Resume button: stops capture, closes the Deepgram connection and
+  reconnects automatically on resume.
+- Transcripts are saved to disk (project transcripts/ by default, configurable
+  via TRANSCRIPT_DIR in .env or --transcript-dir).
+- Error handling: every failure (auth, quota/budget, deprecated model, network,
+  WebSocket drops, missing audio) is mapped to a clear Russian message shown in
+  the UI status bar and written to the log file.
 
 Usage:
     python scripts/live_translate.py --check                 # preflight: validate keys and model
     python scripts/live_translate.py --list-devices         # show loopback audio devices
-    python scripts/live_translate.py                         # live call via Phone Link
+    python scripts/live_translate.py                        # live call via Phone Link
     python scripts/live_translate.py --device "C-Media"      # pick a specific output device
     python scripts/live_translate.py --test-file recordings\\call_test.wav   # replay a recording
     python scripts/live_translate.py --test-file recordings\\call_test.wav --headless  # console mode
@@ -41,6 +47,8 @@ import soundcard as sc
 import websockets
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LOGO_GLOB = PROJECT_ROOT / "assets" / "logo.*"
+DEFAULT_TRANSCRIPT_DIR = PROJECT_ROOT / "transcripts"
 
 # Audio format expected by Deepgram: 16 kHz mono 16-bit PCM.
 SRC_RATE = 48_000
@@ -48,7 +56,6 @@ OUT_RATE = 16_000
 DOWN_RATIO = SRC_RATE // OUT_RATE  # 3
 CHUNK_MS = 100
 FRAMES_PER_CHUNK = SRC_RATE * CHUNK_MS // 1000  # 4800 frames at 48 kHz
-BYTES_PER_CHUNK = OUT_RATE * CHUNK_MS // 1000 * 2  # 16-bit -> 2 bytes per sample
 
 DEEPGRAM_WS = "wss://api.deepgram.com/v1/listen"
 DEEPGRAM_PROJECTS_URL = "https://api.deepgram.com/v1/projects"
@@ -72,10 +79,11 @@ SYSTEM_PROMPT = (
 log = logging.getLogger("live_translate")
 
 
-def load_env() -> dict[str, str]:
-    """Load simple KEY=VALUE pairs from the project .env file."""
+def load_env(env_path: Path | None = None) -> dict[str, str]:
+    """Load simple KEY=VALUE pairs from a .env file (project .env by default)."""
+    if env_path is None:
+        env_path = PROJECT_ROOT / ".env"
     env: dict[str, str] = {}
-    env_path = PROJECT_ROOT / ".env"
     if not env_path.exists():
         return env
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -106,6 +114,14 @@ def setup_logging() -> Path:
     return log_path
 
 
+def db_of(mono: np.ndarray) -> float:
+    """Return the dBFS level of a float mono signal (-180 for digital silence)."""
+    if len(mono) == 0:
+        return -180.0
+    rms = float(np.sqrt(np.mean(np.square(mono))))
+    return 20 * math.log10(max(rms, 1e-9))
+
+
 @dataclass
 class Settings:
     """Runtime settings loaded from .env, with CLI overrides applied later."""
@@ -114,15 +130,18 @@ class Settings:
     openai_key: str = ""
     deepgram_model: str = "nova-3"
     openai_model: str = "gpt-6-luna"
+    transcript_dir: str = ""
 
     @classmethod
-    def from_env(cls) -> Settings:
-        env = load_env()
+    def from_env(cls, env: dict[str, str] | None = None) -> Settings:
+        if env is None:
+            env = load_env()
         return cls(
             deepgram_key=env.get("DEEPGRAM_API_KEY", ""),
             openai_key=env.get("OPENAI_API_KEY", ""),
             deepgram_model=env.get("DEEPGRAM_MODEL", "nova-3"),
             openai_model=env.get("OPENAI_MODEL", "gpt-6-luna"),
+            transcript_dir=env.get("TRANSCRIPT_DIR", ""),
         )
 
     def describe_missing(self) -> list[str]:
@@ -178,53 +197,134 @@ class ConsoleUI:
 
 
 class TkUI:
-    """Always-on-top subtitle window with a status bar and audio level meter."""
+    """Modern dark always-on-top window: logo, status bar, level meter, controls."""
 
+    BG = "#0b0d12"
+    CARD = "#151a26"
+    ACCENT = "#4f8cff"
+    TEXT = "#e8eaf0"
+    MUTED = "#8a92a6"
+    MUTED2 = "#565b66"
+    PEND = "#3a4152"
     KIND_COLORS: ClassVar[dict[str, str]] = {
         "info": "#8a8f98",
-        "ok": "#34d399",
-        "warn": "#fbbf24",
+        "ok": "#22c55e",
+        "warn": "#f59e0b",
         "error": "#f87171",
     }
 
-    def __init__(self) -> None:
+    def __init__(self, pause_event: threading.Event) -> None:
         import tkinter as tk  # imported here so --headless works without a display
 
+        self._enable_dpi_awareness()
         self.tk = tk
+        self.pause_event = pause_event
         self.root = tk.Tk()
+        self._enable_dark_titlebar()
         self.root.title("Перевод звонка")
         self.root.attributes("-topmost", True)
-        self.root.configure(bg="#0f1016")
-        self.root.geometry("820x520")
+        self.root.configure(bg=self.BG)
+        self.root.geometry("860x580")
+        self.root.minsize(720, 480)
 
-        top = tk.Frame(self.root, bg="#0f1016")
-        top.pack(fill="x", padx=10, pady=(8, 0))
+        # --- header: logo, title, controls -------------------------------------
+        header = tk.Frame(self.root, bg=self.BG)
+        header.pack(fill="x", padx=16, pady=(14, 0))
+        self._load_logo(header)
+        title_box = tk.Frame(header, bg=self.BG)
+        title_box.pack(side="left", padx=(10, 8) if self._has_logo else 0)
+        tk.Label(
+            title_box,
+            text="Перевод звонка",
+            bg=self.BG,
+            fg=self.TEXT,
+            font=("Segoe UI", 15, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            title_box,
+            text="Deepgram · OpenAI · EN → RU",
+            bg=self.BG,
+            fg=self.MUTED2,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w")
+
+        self.clear_btn = tk.Button(
+            header,
+            text="Очистить",
+            command=self._on_clear,
+            relief="flat",
+            bg=self.CARD,
+            fg=self.MUTED,
+            activebackground="#1d2436",
+            activeforeground=self.TEXT,
+            bd=0,
+            padx=14,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 10),
+        )
+        self.clear_btn.pack(side="right")
+        self.pause_btn = tk.Button(
+            header,
+            text="⏸ Пауза",
+            command=self._on_pause,
+            relief="flat",
+            bg=self.CARD,
+            fg=self.TEXT,
+            activebackground="#1d2436",
+            activeforeground=self.TEXT,
+            bd=0,
+            padx=14,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.pause_btn.pack(side="right", padx=(0, 8))
+
+        # --- status bar: dot + message + level meter ---------------------------
+        status_bar = tk.Frame(self.root, bg=self.CARD)
+        status_bar.pack(fill="x", padx=16, pady=(12, 0))
+        self.status_dot = tk.Canvas(
+            status_bar, width=10, height=10, bg=self.CARD, highlightthickness=0
+        )
+        self.status_dot.pack(side="left", padx=(10, 8), pady=8)
+        self.status_dot.create_oval(1, 1, 9, 9, fill="#8a8f98", outline="", tags="dot")
         self.status_var = tk.StringVar(value="Запуск...")
-        self.status_label = tk.Label(
-            top, textvariable=self.status_var, anchor="w", bg="#0f1016", fg="#8a8f98", font=("Segoe UI", 11)
+        tk.Label(
+            status_bar,
+            textvariable=self.status_var,
+            anchor="w",
+            bg=self.CARD,
+            fg=self.MUTED,
+            font=("Segoe UI", 10),
+        ).pack(side="left", fill="x", expand=True)
+        self.level_bar = tk.Canvas(
+            status_bar, width=90, height=8, bg=self.BG, highlightthickness=0
         )
-        self.status_label.pack(side="left", fill="x", expand=True)
-        self.level_var = tk.StringVar(value="")
-        tk.Label(top, textvariable=self.level_var, bg="#0f1016", fg="#565b66", font=("Segoe UI", 10)).pack(
-            side="right"
-        )
+        self.level_bar.pack(side="right", padx=(8, 0))
 
+        # --- transcript area ----------------------------------------------------
         self.text = tk.Text(
             self.root,
             wrap="word",
-            bg="#0f1016",
-            fg="#e5e7eb",
-            insertbackground="#e5e7eb",
+            bg=self.BG,
+            fg=self.TEXT,
+            insertbackground=self.TEXT,
             relief="flat",
-            padx=14,
+            padx=16,
             pady=10,
             font=("Segoe UI", 13),
+            highlightthickness=0,
         )
-        self.text.pack(fill="both", expand=True, padx=10, pady=8)
-        self.text.tag_configure("en", foreground="#9aa0ae", font=("Segoe UI", 12))
-        self.text.tag_configure("ru", foreground="#f4f4f5", font=("Segoe UI", 20, "bold"))
-        self.text.tag_configure("pending", foreground="#3f3f46", font=("Segoe UI", 20, "bold"))
-        self.text.tag_configure("sys", foreground="#f87171", font=("Segoe UI", 12))
+        self.text.pack(fill="both", expand=True, padx=16, pady=(10, 4))
+        self.text.tag_configure("en", foreground=self.MUTED, font=("Segoe UI", 11))
+        self.text.tag_configure(
+            "ru", foreground=self.TEXT, font=("Segoe UI", 20, "bold")
+        )
+        self.text.tag_configure(
+            "pending", foreground=self.PEND, font=("Segoe UI", 20, "bold")
+        )
+        self.text.tag_configure("gap", font=("Segoe UI", 5))
         self.text.configure(state="disabled")
 
         self.interim_var = tk.StringVar(value="")
@@ -232,18 +332,89 @@ class TkUI:
             self.root,
             textvariable=self.interim_var,
             anchor="w",
-            bg="#0f1016",
-            fg="#6b7280",
-            font=("Segoe UI", 13, "italic"),
-        ).pack(fill="x", padx=14, pady=(0, 10))
+            bg=self.BG,
+            fg=self.MUTED2,
+            font=("Segoe UI", 12, "italic"),
+        ).pack(fill="x", padx=20, pady=(0, 12))
 
         self._events: queue.Queue = queue.Queue()
-        self._blocks: deque[dict] = deque(maxlen=40)  # each: {"en": str, "ru": str | None}
+        self._blocks: deque[dict] = deque(
+            maxlen=40
+        )  # each: {"en": str, "ru": str | None}
         self._status: tuple[str, str] = ("info", "Запуск...")
-        self._level = ""
+        self._level_db = -180.0
         self.root.after(100, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._closed = False
+
+    # -- logo / window chrome -------------------------------------------------
+
+    def _enable_dpi_awareness(self) -> None:
+        """Ask Windows for per-monitor DPI awareness so fonts stay crisp."""
+        try:
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            log.debug("DPI awareness unavailable", exc_info=True)
+
+    def _enable_dark_titlebar(self) -> None:
+        """Use the Windows 11 immersive dark title bar."""
+        try:
+            import ctypes
+
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            value = ctypes.c_int(1)
+            for attribute in (
+                20,
+                19,
+            ):  # DWMWA_USE_IMMERSIVE_DARK_MODE on new/older builds
+                if (
+                    ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                        hwnd, attribute, ctypes.byref(value), 4
+                    )
+                    == 0
+                ):
+                    break
+        except Exception:
+            log.debug("dark titlebar unavailable", exc_info=True)
+
+    def _load_logo(self, parent) -> None:
+        """Show the app logo in the header and as the window icon, if present."""
+        self._has_logo = False
+        candidates = (
+            sorted(PROJECT_ROOT.glob("assets/logo.*"))
+            if LOGO_GLOB.parent.exists()
+            else []
+        )
+        for candidate in candidates:
+            try:
+                photo = self.tk.PhotoImage(file=str(candidate))
+            except Exception:
+                log.debug(
+                    "logo candidate %s not readable by Tk", candidate, exc_info=True
+                )
+                continue
+            small = self._subsample_to(photo, 32)
+            icon = self._subsample_to(photo, 128)
+            self._logo_photo = small  # keep references alive
+            self._icon_photo = icon
+            tk_label = self.tk.Label(parent, image=small, bg=self.BG)
+            tk_label.pack(side="left")
+            self.root.iconphoto(True, icon)
+            self._has_logo = True
+            break
+
+    @staticmethod
+    def _subsample_to(photo, target: int):
+        """Shrink a tk PhotoImage to roughly target pixels per side."""
+        factor = 1
+        while (
+            photo.width() // (factor * 2) >= target
+            and photo.height() // (factor * 2) >= target
+        ):
+            factor *= 2
+        return photo.subsample(factor, factor) if factor > 1 else photo
 
     # -- thread-safe API used by pipeline threads ---------------------------
 
@@ -255,20 +426,13 @@ class TkUI:
         self._events.put(("interim", text))
 
     def add_final(self, en: str) -> None:
-        self._blocks.append({"en": en, "ru": None})
-        self._events.put(("render", None))
+        self._events.put(("final", en))
 
     def set_last_ru(self, ru: str) -> None:
-        if self._blocks:
-            self._blocks[-1]["ru"] = ru
-        self._events.put(("render", None))
+        self._events.put(("ru", ru))
 
     def set_level(self, db: float) -> None:
-        if db <= -90:
-            level = "вход: тишина"
-        else:
-            level = f"вход: {db:.0f} дБ"
-        self._events.put(("level", level))
+        self._events.put(("level", db))
 
     # -- tk main thread ------------------------------------------------------
 
@@ -280,43 +444,72 @@ class TkUI:
                 if kind == "status":
                     self._status = (event[1], event[2])
                 elif kind == "level":
-                    self._level = event[1]
+                    self._level_db = event[1]
                 elif kind == "interim":
                     self.interim_var.set(event[1])
-                elif kind == "render":
+                elif kind == "final":
+                    self._blocks.append({"en": event[1], "ru": None})
+                    self._render()
+                elif kind == "ru":
+                    if self._blocks:
+                        self._blocks[-1]["ru"] = event[1]
                     self._render()
         except queue.Empty:
             pass
-        color = self.KIND_COLORS.get(self._status[0], "#8a8f98")
-        self.status_label.configure(fg=color)
         self.status_var.set(self._status[1])
-        self.level_var.set(self._level)
+        self.status_dot.itemconfigure(
+            "dot", fill=self.KIND_COLORS.get(self._status[0], "#8a8f98")
+        )
+        self._render_level()
         if not self._closed:
             self.root.after(100, self._poll)
+
+    def _render_level(self) -> None:
+        """Draw the input level as a small bar: -90 dB -> empty, 0 dB -> full."""
+        self.level_bar.delete("fill")
+        width = 90
+        if self._level_db > -90:
+            frac = min(1.0, max(0.0, (self._level_db + 90) / 90))
+            color = "#22c55e" if self._level_db > SOUND_DB_THRESHOLD else self.MUTED2
+            self.level_bar.create_rectangle(
+                0, 0, int(width * frac), 8, fill=color, outline="", tags="fill"
+            )
 
     def _render(self) -> None:
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
-        for block in self._blocks:
+        for index, block in enumerate(self._blocks):
+            if index:
+                self.text.insert("end", "\n", "gap")
+            self.text.insert("end", f"EN: {block['en']}\n", "en")
             if block["ru"] is None:
-                self.text.insert("end", f"EN: {block['en']}\n", "en")
                 self.text.insert("end", "… перевод\n", "pending")
             else:
-                self.text.insert("end", f"EN: {block['en']}\n", "en")
                 self.text.insert("end", f"{block['ru']}\n", "ru")
         self.text.see("end")
         self.text.configure(state="disabled")
 
+    def _on_pause(self) -> None:
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.pause_btn.configure(text="⏸ Пауза")
+            self.set_status("info", "Продолжаю захват и соединение…")
+        else:
+            self.pause_event.set()
+            self.pause_btn.configure(text="▶ Продолжить")
+            self.interim_var.set("")
+            self.set_status("warn", "Пауза: захват остановлен, соединение закроется")
+
+    def _on_clear(self) -> None:
+        self._blocks.clear()
+        self.interim_var.set("")
+        self._render()
+
     def _on_close(self) -> None:
         self._closed = True
-        if self._stop_event:
-            self._stop_event.set()
         self.root.destroy()
 
-    _stop_event: threading.Event | None = None
-
     def run_mainloop(self, stop: threading.Event) -> None:
-        self._stop_event = stop
         self.root.mainloop()
 
     def close(self) -> None:
@@ -345,7 +538,10 @@ def openai_explain(status: int, body: dict, model: str) -> tuple[str, bool]:
     raw = str(error.get("message", "") or body)[:160].replace("\n", " ")
 
     if status == 401:
-        return ("OpenAI: ключ неверен или отозван (401). Создайте новый ключ в .env", False)
+        return (
+            "OpenAI: ключ неверен или отозван (401). Создайте новый ключ в .env",
+            False,
+        )
     if status == 403:
         return (
             (
@@ -368,10 +564,10 @@ def openai_explain(status: int, body: dict, model: str) -> tuple[str, bool]:
                 ),
                 False,
             )
-        return ("OpenAI: слишком частые запросы (rate limit) — повторяю с паузой", True)
+        return "OpenAI: слишком частые запросы (rate limit) — повторяю с паузой", True
     if status >= 500:
-        return (f"OpenAI: сбой на стороне сервера ({status}) — повторяю", True)
-    return (f"OpenAI: ошибка запроса (HTTP {status}). ({etype}/{code}: {raw})", False)
+        return f"OpenAI: сбой на стороне сервера ({status}) — повторяю", True
+    return f"OpenAI: ошибка запроса (HTTP {status}). ({etype}/{code}: {raw})", False
 
 
 def extract_output_text(data: dict) -> str:
@@ -403,7 +599,9 @@ class Translator:
 
     MAX_ATTEMPTS = 3
 
-    def __init__(self, settings: Settings, ui: ConsoleUI | TkUI, client: httpx.AsyncClient) -> None:
+    def __init__(
+        self, settings: Settings, ui: ConsoleUI | TkUI, client: httpx.AsyncClient
+    ) -> None:
         self.settings = settings
         self.ui = ui
         self.client = client
@@ -411,7 +609,9 @@ class Translator:
         self.fatal_error: str | None = None
         self._reasoning_supported: bool | None = None  # None = not probed yet
 
-    async def _post_responses(self, prompt: str, max_output_tokens: int) -> httpx.Response:
+    async def _post_responses(
+        self, prompt: str, max_output_tokens: int
+    ) -> httpx.Response:
         """POST /v1/responses; auto-retries once without the reasoning parameter
         if the model rejects it (older/newer models may not support it)."""
         body: dict = {
@@ -423,7 +623,9 @@ class Translator:
         if self._reasoning_supported is not False:
             body["reasoning"] = {"effort": "low"}
         headers = {"Authorization": f"Bearer {self.settings.openai_key}"}
-        response = await self.client.post(OPENAI_RESPONSES_URL, json=body, headers=headers)
+        response = await self.client.post(
+            OPENAI_RESPONSES_URL, json=body, headers=headers
+        )
         if response.status_code == 400 and self._reasoning_supported is None:
             try:
                 raw = json.dumps(response.json())[:400]
@@ -432,8 +634,13 @@ class Translator:
             if "reasoning" in raw:
                 self._reasoning_supported = False
                 body.pop("reasoning", None)
-                self.ui.set_status("warn", "OpenAI: модель не приняла параметр reasoning — пробую без него")
-                response = await self.client.post(OPENAI_RESPONSES_URL, json=body, headers=headers)
+                self.ui.set_status(
+                    "warn",
+                    "OpenAI: модель не приняла параметр reasoning — пробую без него",
+                )
+                response = await self.client.post(
+                    OPENAI_RESPONSES_URL, json=body, headers=headers
+                )
         else:
             self._reasoning_supported = True
         return response
@@ -455,14 +662,19 @@ class Translator:
                     )
                     await asyncio.sleep(1.5 * attempt)
                     continue
-                self.ui.set_status("error", f"OpenAI: сеть недоступна — перевод недоступен ({exc.__class__.__name__})")
+                self.ui.set_status(
+                    "error",
+                    f"OpenAI: сеть недоступна — перевод недоступен ({exc.__class__.__name__})",
+                )
                 return None
 
             if response.status_code == 200:
                 data = response.json()
                 ru = extract_output_text(data)
                 if not ru:
-                    self.ui.set_status("warn", "OpenAI: пустой ответ модели — сегмент пропущен")
+                    self.ui.set_status(
+                        "warn", "OpenAI: пустой ответ модели — сегмент пропущен"
+                    )
                     return None
                 self.history.append((text, ru))
                 log.info("translated: %r -> %r", text[:80], ru[:80])
@@ -472,7 +684,9 @@ class Translator:
                 body = response.json()
             except ValueError:
                 body = {}
-            message, retryable = openai_explain(response.status_code, body, self.settings.openai_model)
+            message, retryable = openai_explain(
+                response.status_code, body, self.settings.openai_model
+            )
             if retryable and attempt < self.MAX_ATTEMPTS:
                 self.ui.set_status("warn", f"{message} ({attempt}/{self.MAX_ATTEMPTS})")
                 await asyncio.sleep(1.5 * attempt)
@@ -490,7 +704,59 @@ class Translator:
 
 
 # ---------------------------------------------------------------------------
-# Deepgram streaming over WebSocket with reconnect
+# Transcript saving
+# ---------------------------------------------------------------------------
+
+
+class TranscriptWriter:
+    """Saves each recognized segment with its translation into a Markdown file."""
+
+    def __init__(
+        self, directory: Path, settings: Settings, ui: ConsoleUI | TkUI
+    ) -> None:
+        self.directory = Path(directory).expanduser()
+        self.settings = settings
+        self.ui = ui
+        self.path: Path | None = None
+        self.failed = False
+
+    def start(self) -> None:
+        """Create the directory and the per-call Markdown file with a header."""
+        if self.failed:
+            return
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.path = self.directory / f"call_{datetime.now():%Y-%m-%d_%H%M%S}.md"
+            header = (
+                f"# Транскрипция звонка\n\n"
+                f"- Дата: {datetime.now():%d.%m.%Y %H:%M}\n"
+                f"- Распознавание: Deepgram {self.settings.deepgram_model}\n"
+                f"- Перевод: OpenAI {self.settings.openai_model}\n\n"
+            )
+            self.path.write_text(header, encoding="utf-8")
+        except OSError as exc:
+            self.failed = True
+            self.ui.set_status(
+                "warn",
+                f"Транскрипция: не удалось создать файл ({exc.__class__.__name__})",
+            )
+
+    def write_pair(self, en: str, ru: str) -> None:
+        """Append one recognized segment with its translation."""
+        if self.failed or self.path is None:
+            return
+        try:
+            with self.path.open("a", encoding="utf-8") as file:
+                file.write(f"- **{datetime.now():%H:%M:%S}** {ru}\n  - EN: {en}\n")
+        except OSError as exc:
+            self.failed = True
+            self.ui.set_status(
+                "warn", f"Транскрипция: запись прервана ({exc.__class__.__name__})"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Deepgram streaming over WebSocket with reconnect and pause support
 # ---------------------------------------------------------------------------
 
 
@@ -504,6 +770,8 @@ class DeepgramStream:
         self.ui = ui
         self.on_final = on_final  # callable(str) for each final non-empty transcript
         self._close_sent = False
+        self._eof = False  # True after the audio source signalled end of stream
+        self._fatal = False  # True after a non-recoverable Deepgram error
 
     def _params(self) -> str:
         return (
@@ -511,35 +779,61 @@ class DeepgramStream:
             "&interim_results=true&endpointing=300&encoding=linear16&sample_rate=16000&channels=1"
         )
 
-    async def run(self, audio_q: asyncio.Queue, stop: threading.Event) -> None:
+    async def run(
+        self, audio_q: asyncio.Queue, stop: threading.Event, pause: threading.Event
+    ) -> None:
         """Connect, stream audio, reconnect on failures until stopped."""
         attempt = 0
         while not stop.is_set():
+            if pause.is_set():
+                # Wait for resume, then reconnect with a fresh connection.
+                self.ui.set_status("warn", "Пауза: соединение закрыто")
+                while pause.is_set() and not stop.is_set():
+                    await asyncio.sleep(0.25)
+                if stop.is_set():
+                    return
+                self.ui.set_status("info", "Продолжаю: переподключаюсь к Deepgram…")
             try:
                 async with websockets.connect(
                     DEEPGRAM_WS + "?" + self._params(),
-                    additional_headers={"Authorization": f"Token {self.settings.deepgram_key}"},
+                    additional_headers={
+                        "Authorization": f"Token {self.settings.deepgram_key}"
+                    },
                     max_size=2**22,
                 ) as ws:
                     self.ui.set_status("ok", "Deepgram: подключено, слушаю собеседника")
                     attempt = 0
                     self._close_sent = False
-                    clean = await self._session(ws, audio_q, stop)
-                    if clean:
+                    clean = await self._session(ws, audio_q, stop, pause)
+                    if self._eof or stop.is_set() or self._fatal:
                         return
-                    if not stop.is_set():
-                        self.ui.set_status("warn", "Deepgram: соединение потеряно, переподключаюсь…")
+                    if not clean and not stop.is_set():
+                        self.ui.set_status(
+                            "warn", "Deepgram: соединение потеряно, переподключаюсь…"
+                        )
+                    # clean && not eof -> session closed due to pause: loop back
             except websockets.InvalidStatus as exc:
                 code = exc.response.status_code if exc.response else 0
                 if code in (401, 403):
-                    self.ui.set_status("error", f"Deepgram: ключ неверен или нет доступа (HTTP {code}). Остановлено")
+                    self.ui.set_status(
+                        "error",
+                        f"Deepgram: ключ неверен или нет доступа (HTTP {code}). Остановлено",
+                    )
                     return
                 if code == 402:
-                    self.ui.set_status("error", "Deepgram: кредит исчерпан — пополните баланс. Остановлено")
+                    self.ui.set_status(
+                        "error",
+                        "Deepgram: кредит исчерпан — пополните баланс. Остановлено",
+                    )
                     return
-                self.ui.set_status("error", f"Deepgram: сервер отклонил подключение (HTTP {code})")
+                self.ui.set_status(
+                    "error", f"Deepgram: сервер отклонил подключение (HTTP {code})"
+                )
             except OSError as exc:
-                self.ui.set_status("error", f"Deepgram: нет соединения с сетью ({exc.__class__.__name__})")
+                self.ui.set_status(
+                    "error",
+                    f"Deepgram: нет соединения с сетью ({exc.__class__.__name__})",
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -549,21 +843,35 @@ class DeepgramStream:
             attempt += 1
             if attempt > self.MAX_RECONNECTS:
                 self.ui.set_status(
-                    "error", "Deepgram: не удалось переподключиться после нескольких попыток. Остановлено"
+                    "error",
+                    "Deepgram: не удалось переподключиться после нескольких попыток. Остановлено",
                 )
                 return
             await asyncio.sleep(min(2**attempt, 8))
 
-    async def _session(self, ws, audio_q: asyncio.Queue, stop: threading.Event) -> bool:
+    async def _session(
+        self, ws, audio_q: asyncio.Queue, stop: threading.Event, pause: threading.Event
+    ) -> bool:
         """Run sender+receiver for one connection. Returns True on clean shutdown."""
 
         async def sender() -> None:
             while not stop.is_set():
+                if pause.is_set():
+                    # Pause: close the stream cleanly even if no audio is arriving.
+                    self._close_sent = True
+                    await ws.send(json.dumps({"type": "CloseStream"}))
+                    return
                 try:
                     item = await asyncio.wait_for(audio_q.get(), timeout=0.5)
                 except TimeoutError:
                     continue
                 if item is None:  # EOF sentinel from the audio thread
+                    self._eof = True
+                    self._close_sent = True
+                    await ws.send(json.dumps({"type": "CloseStream"}))
+                    return
+                if pause.is_set():
+                    # Pause: close the stream cleanly; audio chunk is dropped.
                     self._close_sent = True
                     await ws.send(json.dumps({"type": "CloseStream"}))
                     return
@@ -578,9 +886,13 @@ class DeepgramStream:
                 try:
                     message = await asyncio.wait_for(ws.recv(), timeout=0.5)
                 except TimeoutError:
+                    if pause.is_set() and self._close_sent:
+                        continue  # sender closed; wait for the server to close
                     continue
                 except websockets.ConnectionClosed:
-                    return self._close_sent  # server closed the socket: clean only if we asked
+                    return (
+                        self._close_sent
+                    )  # server closed the socket: clean only if we asked
                 try:
                     data = json.loads(message)
                 except ValueError:
@@ -588,7 +900,9 @@ class DeepgramStream:
                 msg_type = data.get("type")
                 if msg_type == "Results":
                     alternatives = data.get("channel", {}).get("alternatives", [])
-                    transcript = (alternatives[0].get("transcript", "") if alternatives else "").strip()
+                    transcript = (
+                        alternatives[0].get("transcript", "") if alternatives else ""
+                    ).strip()
                     if not transcript:
                         continue
                     if data.get("is_final"):
@@ -596,13 +910,23 @@ class DeepgramStream:
                     else:
                         self.ui.set_interim(transcript)
                 elif msg_type == "Error":
-                    description = str(data.get("description") or data.get("message") or data.get("code", ""))
+                    description = str(
+                        data.get("description")
+                        or data.get("message")
+                        or data.get("code", "")
+                    )
                     lowered = description.lower()
-                    if "credit" in lowered or "balance" in lowered or str(data.get("code")) == "402":
+                    if (
+                        "credit" in lowered
+                        or "balance" in lowered
+                        or str(data.get("code")) == "402"
+                    ):
                         self.ui.set_status(
-                            "error", "Deepgram: кредит исчерпан — пополните баланс. Остановлено"
+                            "error",
+                            "Deepgram: кредит исчерпан — пополните баланс. Остановлено",
                         )
-                        return True  # fatal, treat as finished
+                        self._fatal = True
+                        return True  # fatal, no reconnect
                     self.ui.set_status("warn", f"Deepgram: {description[:160]}")
                 # Metadata and other message types are ignored
             return True  # stop requested: end the outer loop without reconnecting
@@ -640,12 +964,16 @@ def pick_loopback_microphone(device_substr: str | None):
         if matches:
             return matches[0]
         names = ", ".join(repr(m.name) for m in loopbacks)
-        raise RuntimeError(f"Loopback-устройство по фильтру {device_substr!r} не найдено. Доступны: {names}")
+        raise RuntimeError(
+            f"Loopback-устройство по фильтру {device_substr!r} не найдено. Доступны: {names}"
+        )
     speaker = sc.default_speaker()
     for mic in loopbacks:
         if mic.id == speaker.id:
             return mic
-    raise RuntimeError(f"Для динамика {speaker.name!r} нет loopback-захвата — укажите --device")
+    raise RuntimeError(
+        f"Для динамика {speaker.name!r} нет loopback-захвата — укажите --device"
+    )
 
 
 class Downampler:
@@ -655,16 +983,12 @@ class Downampler:
         self._carry = np.empty(0, dtype=np.float64)
 
     def process(self, mono_48k: np.ndarray) -> bytes:
-        usable = (len(mono_48k) // DOWN_RATIO) * DOWN_RATIO
-        if usable:
-            data = np.concatenate([self._carry, mono_48k[:usable]])
-            self._carry = mono_48k[usable:].astype(np.float64).copy()
-        else:
-            data = self._carry
-        usable_data = (len(data) // DOWN_RATIO) * DOWN_RATIO
-        if usable_data == 0:
+        data = np.concatenate([self._carry, np.asarray(mono_48k, dtype=np.float64)])
+        usable = (len(data) // DOWN_RATIO) * DOWN_RATIO
+        self._carry = data[usable:].copy()
+        if usable == 0:
             return b""
-        down = data[:usable_data].reshape(-1, DOWN_RATIO).mean(axis=1)
+        down = data[:usable].reshape(-1, DOWN_RATIO).mean(axis=1)
         return np.clip(down, -32768, 32767).astype("<i2").tobytes()
 
 
@@ -676,8 +1000,14 @@ def audio_thread_worker(
     audio_q: asyncio.Queue,
     ui: ConsoleUI | TkUI,
     stop: threading.Event,
+    pause: threading.Event,
 ) -> None:
-    """Produce 16 kHz PCM chunks into the asyncio queue; None on EOF (file mode)."""
+    """Produce 16 kHz PCM chunks into the asyncio queue; None on EOF (file mode).
+
+    While `pause` is set the audio is drained (not queued) and the silence
+    warning is suppressed, so pausing looks like a clean stop to the rest of
+    the pipeline.
+    """
     downsampler = Downampler()
     last_sound_time = time.monotonic()
     last_warn_time = 0.0
@@ -693,15 +1023,17 @@ def audio_thread_worker(
 
     def handle_level(mono: np.ndarray) -> None:
         nonlocal last_sound_time, last_warn_time
-        rms = float(np.sqrt(np.mean(np.square(mono)))) if len(mono) else 0.0
-        db = 20 * math.log10(max(rms, 1e-9))
+        db = db_of(mono)
         ui.set_level(db)
         if db > SOUND_DB_THRESHOLD:
             last_sound_time = time.monotonic()
         elif mode == "live":
             silent_for = time.monotonic() - last_sound_time
             now = time.monotonic()
-            if silent_for > SILENCE_WARN_AFTER_S and now - last_warn_time > SILENCE_WARN_REPEAT_S:
+            if (
+                silent_for > SILENCE_WARN_AFTER_S
+                and now - last_warn_time > SILENCE_WARN_REPEAT_S
+            ):
                 last_warn_time = now
                 ui.set_status(
                     "warn",
@@ -715,9 +1047,15 @@ def audio_thread_worker(
                 rate = wav_file.getframerate()
                 channels = wav_file.getnchannels()
                 if rate != SRC_RATE:
-                    ui.set_status("error", f"WAV должен быть {SRC_RATE} Гц, а это {rate} Гц")
+                    ui.set_status(
+                        "error", f"WAV должен быть {SRC_RATE} Гц, а это {rate} Гц"
+                    )
                     return
                 while not stop.is_set():
+                    while pause.is_set() and not stop.is_set():
+                        time.sleep(0.05)  # paused during replay: hold position
+                    if stop.is_set():
+                        break
                     raw = wav_file.readframes(FRAMES_PER_CHUNK)
                     if not raw:
                         break
@@ -737,6 +1075,8 @@ def audio_thread_worker(
                 while not stop.is_set():
                     data = recorder.record(numframes=FRAMES_PER_CHUNK)
                     mono = data.mean(axis=1).astype(np.float64)
+                    if pause.is_set():
+                        continue  # drain the device buffer without queueing
                     handle_level(mono)
                     chunk = downsampler.process(mono)
                     if chunk:
@@ -746,7 +1086,17 @@ def audio_thread_worker(
         log.exception("audio thread failed")
     finally:
         if mode == "file":
-            loop.call_soon_threadsafe(lambda: audio_q.put_nowait(None))
+
+            def _put_eof() -> None:
+                try:
+                    audio_q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+            try:
+                loop.call_soon_threadsafe(_put_eof)
+            except RuntimeError:
+                log.debug("event loop closed before EOF sentinel", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -754,8 +1104,20 @@ def audio_thread_worker(
 # ---------------------------------------------------------------------------
 
 
-async def run_pipeline(settings: Settings, ui: ConsoleUI | TkUI, args: argparse.Namespace, stop: threading.Event) -> None:
+async def run_pipeline(
+    settings: Settings,
+    ui: ConsoleUI | TkUI,
+    args: argparse.Namespace,
+    stop: threading.Event,
+    pause: threading.Event,
+    transcript_dir: Path,
+) -> None:
     """Wire audio -> Deepgram -> translator -> UI and run until stopped."""
+    writer = TranscriptWriter(transcript_dir, settings, ui)
+    writer.start()
+    if writer.path is not None:
+        ui.set_status("info", f"Транскрипция сохраняется в: {writer.path}")
+
     translation_q: asyncio.Queue = asyncio.Queue()
     client = httpx.AsyncClient(timeout=httpx.Timeout(25.0))
     translator = Translator(settings, ui, client)
@@ -767,8 +1129,11 @@ async def run_pipeline(settings: Settings, ui: ConsoleUI | TkUI, args: argparse.
                 ru = await translator.translate(en)
                 if ru is not None:
                     ui.set_last_ru(ru)
-                elif translator.fatal_error:
+                    writer.write_pair(en, ru)
+                else:
                     ui.set_last_ru("⚠ перевод недоступен — см. статус")
+                    if translator.fatal_error:
+                        writer.write_pair(en, "⚠ перевод недоступен")
             finally:
                 translation_q.task_done()
 
@@ -780,10 +1145,19 @@ async def run_pipeline(settings: Settings, ui: ConsoleUI | TkUI, args: argparse.
     loop = asyncio.get_running_loop()
     worker_task = asyncio.create_task(translation_worker())
     audio_q = asyncio.Queue(maxsize=100)
-    deepgram_task = asyncio.create_task(deepgram.run(audio_q, stop))
+    deepgram_task = asyncio.create_task(deepgram.run(audio_q, stop, pause))
     audio_thread = threading.Thread(
         target=audio_thread_worker,
-        args=("file" if args.test_file else "live", args.test_file, args.device, loop, audio_q, ui, stop),
+        args=(
+            "file" if args.test_file else "live",
+            args.test_file,
+            args.device,
+            loop,
+            audio_q,
+            ui,
+            stop,
+            pause,
+        ),
         daemon=True,
     )
     audio_thread.start()
@@ -830,7 +1204,9 @@ async def preflight(settings: Settings) -> int:
                 if response.status_code == 200:
                     print("✓ Deepgram: ключ принят")
                 elif response.status_code in (401, 403):
-                    print("✗ Deepgram: ключ отклонён (401/403) — проверьте DEEPGRAM_API_KEY")
+                    print(
+                        "✗ Deepgram: ключ отклонён (401/403) — проверьте DEEPGRAM_API_KEY"
+                    )
                     problems += 1
                 elif response.status_code == 402:
                     print("✗ Deepgram: кредит исчерпан — пополните баланс")
@@ -868,13 +1244,17 @@ async def preflight(settings: Settings) -> int:
                     data = response.json()
                     text = extract_output_text(data)
                     elapsed = (time.perf_counter() - started) * 1000
-                    print(f"✓ OpenAI: модель {settings.openai_model} ответила за {elapsed:.0f} мс: «{text}»")
+                    print(
+                        f"✓ OpenAI: модель {settings.openai_model} ответила за {elapsed:.0f} мс: «{text}»"
+                    )
                 else:
                     try:
                         error_body = response.json()
                     except ValueError:
                         error_body = {}
-                    message, _ = openai_explain(response.status_code, error_body, settings.openai_model)
+                    message, _ = openai_explain(
+                        response.status_code, error_body, settings.openai_model
+                    )
                     print(f"✗ OpenAI: {message}")
                     problems += 1
             except httpx.HTTPError as exc:
@@ -893,16 +1273,63 @@ async def preflight(settings: Settings) -> int:
 # ---------------------------------------------------------------------------
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Live call translator EN -> RU subtitles")
-    parser.add_argument("--check", action="store_true", help="Проверить ключи и модель, затем выйти")
-    parser.add_argument("--list-devices", action="store_true", help="Показать loopback-устройства и выйти")
-    parser.add_argument("--test-file", type=Path, default=None, help="Проиграть WAV-файл вместо живого звука")
-    parser.add_argument("--device", type=str, default=None, help="Подстрока имени устройства вывода для захвата")
-    parser.add_argument("--headless", action="store_true", help="Вывод в консоль вместо окна")
-    parser.add_argument("--openai-model", type=str, default=None, help="Переопределить модель OpenAI")
-    parser.add_argument("--deepgram-model", type=str, default=None, help="Переопределить модель Deepgram")
-    return parser.parse_args()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Live call translator EN -> RU subtitles"
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="Проверить ключи и модель, затем выйти"
+    )
+    parser.add_argument(
+        "--list-devices",
+        action="store_true",
+        help="Показать loopback-устройства и выйти",
+    )
+    parser.add_argument(
+        "--test-file",
+        type=Path,
+        default=None,
+        help="Проиграть WAV-файл вместо живого звука",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Подстрока имени устройства вывода для захвата",
+    )
+    parser.add_argument(
+        "--transcript-dir",
+        type=Path,
+        default=None,
+        help="Папка для сохранения транскрипций",
+    )
+    parser.add_argument(
+        "--headless", action="store_true", help="Вывод в консоль вместо окна"
+    )
+    parser.add_argument(
+        "--openai-model", type=str, default=None, help="Переопределить модель OpenAI"
+    )
+    parser.add_argument(
+        "--deepgram-model",
+        type=str,
+        default=None,
+        help="Переопределить модель Deepgram",
+    )
+    return parser.parse_args(argv)
+
+
+def resolve_transcript_dir(args: argparse.Namespace, settings: Settings) -> Path:
+    """Resolve the transcript directory: CLI > .env > project transcripts/."""
+    if args.transcript_dir is not None:
+        directory = Path(args.transcript_dir)
+    elif settings.transcript_dir:
+        directory = Path(settings.transcript_dir)
+    else:
+        directory = DEFAULT_TRANSCRIPT_DIR
+    directory = directory.expanduser()
+    if not directory.is_absolute():
+        directory = PROJECT_ROOT / directory
+    return directory
 
 
 def main() -> int:
@@ -922,19 +1349,21 @@ def main() -> int:
 
     log_path = setup_logging()
     stop = threading.Event()
+    pause = threading.Event()
+    transcript_dir = resolve_transcript_dir(args, settings)
 
     ui: ConsoleUI | TkUI
     if args.headless:
         ui = ConsoleUI()
     else:
-        ui = TkUI()
+        ui = TkUI(pause)
 
     problems = settings.describe_missing()
     if problems:
         for problem in problems:
             ui.set_status("error", problem)
         if isinstance(ui, TkUI):
-            ui.run_mainloop(threading.Event())
+            ui.run_mainloop(stop)
             ui.close()
         return 1
 
@@ -942,7 +1371,7 @@ def main() -> int:
 
     def run_async() -> None:
         try:
-            asyncio.run(run_pipeline(settings, ui, args, stop))
+            asyncio.run(run_pipeline(settings, ui, args, stop, pause, transcript_dir))
         except Exception as exc:
             ui.set_status("error", f"Критическая ошибка конвейера: {exc!r}")
             log.exception("pipeline crashed")

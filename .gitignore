@@ -6,9 +6,10 @@
 *token*
 !**/*tokenize*
 
-# --- Private data: voice recordings and logs with call content ---
+# --- Private data: voice recordings, logs and transcripts with call content ---
 recordings/
 logs/
+transcripts/
 
 # --- Python ---
 __pycache__/

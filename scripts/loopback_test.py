@@ -53,7 +53,9 @@ def find_loopback_microphone(source: str | None) -> tuple[str, object]:
         for mic in loopbacks:
             if mic.id == speaker.id:
                 return mic.name, mic
-        raise RuntimeError(f"Loopback microphone for default speaker {speaker.name!r} not found")
+        raise RuntimeError(
+            f"Loopback microphone for default speaker {speaker.name!r} not found"
+        )
 
     needle = source.lower()
     matches = [m for m in loopbacks if needle in m.name.lower()]
@@ -100,7 +102,10 @@ def record(seconds: float, source: str | None, out_path: Path) -> None:
                 wav_file.writeframes(pcm16.tobytes())
 
                 elapsed = time.monotonic() - started
-                print(f"  {min(recorded / SAMPLE_RATE, seconds):4.1f} / {seconds:.0f} s", end="\r")
+                print(
+                    f"  {min(recorded / SAMPLE_RATE, seconds):4.1f} / {seconds:.0f} s",
+                    end="\r",
+                )
 
     elapsed = time.monotonic() - started
     rms = math.sqrt(sum_squares / max(sample_count, 1))
@@ -108,7 +113,9 @@ def record(seconds: float, source: str | None, out_path: Path) -> None:
     peak_db = 20 * math.log10(max(peak, 1e-9))
     print()
     print(f"Saved: {out_path}")
-    print(f"RMS level: {rms_db:.1f} dBFS, peak: {peak_db:.1f} dBFS, elapsed: {elapsed:.1f} s")
+    print(
+        f"RMS level: {rms_db:.1f} dBFS, peak: {peak_db:.1f} dBFS, elapsed: {elapsed:.1f} s"
+    )
     if rms_db < -60.0:
         print("Result: SILENCE (system audio was not captured)")
     else:
@@ -117,9 +124,15 @@ def record(seconds: float, source: str | None, out_path: Path) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="WASAPI loopback recording test")
-    parser.add_argument("--list", action="store_true", help="List audio devices and exit")
-    parser.add_argument("--seconds", type=float, default=15.0, help="Recording duration")
-    parser.add_argument("--source", type=str, default=None, help="Substring of loopback device name")
+    parser.add_argument(
+        "--list", action="store_true", help="List audio devices and exit"
+    )
+    parser.add_argument(
+        "--seconds", type=float, default=15.0, help="Recording duration"
+    )
+    parser.add_argument(
+        "--source", type=str, default=None, help="Substring of loopback device name"
+    )
     parser.add_argument("--out", type=Path, default=None, help="Output WAV path")
     return parser.parse_args()
 
@@ -133,7 +146,11 @@ def main() -> int:
     out_path = args.out
     if out_path is None:
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = Path(__file__).resolve().parent.parent / "recordings" / f"loopback_{stamp}.wav"
+        out_path = (
+            Path(__file__).resolve().parent.parent
+            / "recordings"
+            / f"loopback_{stamp}.wav"
+        )
     try:
         record(args.seconds, args.source, out_path)
     except Exception as exc:  # noqa: BLE001 - CLI must show the real error to the user

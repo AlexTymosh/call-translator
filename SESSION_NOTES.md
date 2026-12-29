@@ -48,8 +48,8 @@
 - Расход на звонок: Deepgram ~$0.005/мин + Luna ~1–2 цента на час разговора → при 5 звонках в год копейки; Deepgram-кредит $200 не истощится.
 
 **Следующий шаг**
-- Пользователь создаёт `OPENAI_API_KEY` (рекомендация: отдельный ключ, restricted to models `gpt-6-luna`, месячный лимит бюджета $5) → добавить в `.env`.
-- Собрать живой поток: loopback (48 кГц, mono, resample 16 кГц) → Deepgram WebSocket (`interim_results`, `endpointing`) → перевод Luna EN→RU → окно субтитров поверх всех окон.
+- Живой тест: GUI-демо на записи (`.\.venv\Scripts\python.exe scripts\live_translate.py --test-file recordings\call_test.wav`) — пользователь должен увидеть окно; затем реальный звонок через Phone Link с запущенным `scripts\live_translate.py` без аргументов.
+- Локальный коммит заметок (после этапа 5) синхронизировать с GitHub: пользователь запускает `git push`.
 
 **Тест Deepgram streaming WS (28.12.2026, вечер)**
 - Установлен `websockets==17.4`; `scripts/deepgram_stream_test.py` гоняет WAV через WS в реальном темпе (48 кГц stereo → 16 кГц mono PCM, чанки 50 мс).
@@ -66,11 +66,35 @@
 - Проверено (29.12.2026): preflight — оба ключа приняты, gpt-6-luna перевела тестовую фразу; полный конвейер на `call_test.wav` — «Sorry. My English» + «is limited.» → «Извините. Мой английский…» + «ограничен.» (контекст между сегментами работает), задержка перевода ~1,5–2 с после финала; чистое завершение процесса; ruff check — без ошибок.
 - Добавлены: `.gitignore` (.env, recordings/, logs/, .venv, __pycache__ и пр.), `.env.example` (только имена переменных), `LICENSE` (MIT), `.gitattributes`, README переписан (установка, команды, уведомления, стоимость, приватность).
 
-**Этап 5 — публикация на GitHub (29.12.2026)**
-- По просьбе пользователя: публичное репо `AlexTymosh/call-translator`, лицензия MIT.
-- Перед коммитом проверено: `git status` не содержит `.env`, `recordings/`, `logs/`, `.venv`; скан на секреты (шаблоны sk-/ключей) по закоммиченным файлам — чисто.
+**Этап 5 — публикация на GitHub (29.12.2026) — завершён**
+- Репо создано и запушено пользователем (одной командой gh; агенту эти действия запрещены политикой opencode.jsonc): **https://github.com/AlexTymosh/call-translator** — публичное, ветка `main`, коммит `31fd45f`.
+- Проверено после публикации: `gh repo view` (PUBLIC, описание на месте); удалённое содержимое корня — 11 элементов, `.env`/`recordings/`/`logs/`/`.venv` отсутствуют; секреты не утекли.
+- Итог этапа: код, README, MIT-лицензия, `.gitignore`, `.env.example` опубликованы; API-ключи остались только в локальном `.env`.
+
+**Этап 6 — UI, пауза, транскрипции, тесты и CI (29.12.2026)**
+- `scripts/live_translate.py` переписан: тёмное окно с логотипом (`assets/logo.png`, 1024×1024, сконвертирован из WebP через PyAV), шапка с кнопками «Пауза/Продолжить» и «Очистить», статус-бар с цветным индикатором и уровнем входа, субтитры RU + EN, черновик распознавания.
+- Пауза: захват останавливается, Deepgram-соединение закрывается (`CloseStream`), при продолжении — новое подключение. Закрытие окна завершает процесс.
+- Транскрипции: `TranscriptWriter` пишет `call_YYYY-MM-DD_HHMMSS.md` (RU + EN, время) в `transcripts/` проекта; папка меняется `--transcript-dir` или `TRANSCRIPT_DIR` в `.env` (относительный путь — от корня проекта).
+- Исправлены баги: `Downampler` терял остаток <3 отсчётов на коротких чанках; sender не замечал паузу при пустой очереди; ошибка Deepgram «кредит исчерпан» вызывала переподключение вместо остановки; гонка при обновлении списка субтитров из фонового потока.
+- Добавлены: `tests/` (40 офлайн-тестов: env/settings, ошибки OpenAI, Responses API, Downampler, TranscriptWriter, пути транскрипций, Deepgram-сессия с фейковым WS: финалы, пауза, фатальная ошибка, reconnect после паузы; Translator через `httpx.MockTransport`), `Taskfile.yml` (`lint`, `format`, `format:check`, `test`, `ci`), `.github/workflows/ci.yml` (windows-latest: ruff check/format + pytest), `start_translator.cmd` (CRLF UTF-8, переходит в папку проекта), dev-зависимости `pytest>=8.3`, `ruff>=0.17.8`, обновлён `uv.lock`.
+- Обновлены `.gitignore` (`transcripts/`), `.env.example` (`TRANSCRIPT_DIR`), `README.md`, `AGENTS.md`.
+- Проверено (29.12.2026): `task ci` — exit 0 (ruff check чисто, ruff format --check чисто, 40 passed); `uv lock --check` ок; `scripts/live_translate.py --check` — оба ключа приняты; headless-прогон на `recordings\call_test.wav` — перевод и запись Markdown-транскрипции работают; TkUI создаётся, логотип грузится (header 32 px, icon 128 px), кнопка паузы переключает состояние; `start_translator.cmd --list-devices` работает из своей папки.
+- Причина ошибки запуска у пользователя: команда `.\.venv\Scripts\python.exe scripts\live_translate.py` выполнялась из `C:\Users\61706`, где `.venv` нет; запускать из папки проекта или через `start_translator.cmd`.
+
+**Этап 6 — PR и перевод описаний на английский (29.12.2026, продолжение)**
+- Этап 6 закоммичен (`d09461a`) в ветку `feature/ui-transcripts-ci`, запушен, создан PR #1: https://github.com/AlexTymosh/call-translator/pull/1. GitHub Actions CI — success.
+- По требованию пользователя: все публичные описания на GitHub (README, PR, коммиты, описание репо) и комментарии в коде — на английском; заголовки PR/коммитов — Conventional Commits с эмодзи, ≤72 символов (цель ≤50), подробности в description; при squash — давать готовый текст squash-коммита.
+- Переведены на английский: `README.md`, описания задач в `Taskfile.yml`. Комментарии/docstrings в коде уже были на английском; UI-строки и сообщения консоли оставлены на русском (продукт для русскоязычного пользователя). Описание репозитория на GitHub уже на английском.
+- Обновлён проектный `AGENTS.md` (язык GitHub-описаний, формат коммитов/PR, squash). Глобальный `C:\Users\61706\.config\opencode\AGENTS.md` из сессии редактировать нельзя (блокирует политика opencode.jsonc) — пользователю передан готовый текст правок для вставки вручную.
+- PR #1: заголовок и описание переведены на английский, формат `✨ feat(app): ...`.
+- Коммит с правками документации — на английском в формате Conventional Commits; запушен в ветку PR.
+
+**Следующий шаг**
+- Пользователю: вставить обновлённые правила в глобальный `AGENTS.md`, включить защиту `main` (ruleset `protect-main` с required check `ci`), слить PR #1 через Squash and merge с выданным английским текстом.
+- Проверить окно и паузу на реальном звонке; при необходимости — косметика UI.
 
 **Открытые вопросы и риски**
 - Phone Link может направлять звук не на default-устройство — при тишине перебрать устройства (`--list`, `--source`).
 - Phone Link не даёт надёжно озвучивать ответы (TTS): полный режим, вероятно, через Twilio pay-as-you-go + локальный бэкенд + Cloudflare Tunnel (Render Free засыпает).
-- Ключи ИИ (Deepgram/LLM/TTS) ещё не выбраны; у Алекса есть OpenAI для сайта, Deepgram даёт $200 кредита.
+- Транскрипции содержат текст звонков — хранятся только локально, в `.gitignore`.
+- `start_translator.cmd` рассчитан на `cmd.exe` с `chcp 65001`; файл должен оставаться в CRLF.

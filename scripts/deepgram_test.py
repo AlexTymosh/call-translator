@@ -90,7 +90,9 @@ def main() -> int:
     print(f"HTTP 200 in {elapsed:.2f} s, audio {len(audio_bytes) / 1_048_576:.1f} MB")
     try:
         metadata = data.get("metadata", {})
-        print(f"request_id: {metadata.get('request_id')}, duration: {metadata.get('duration')} s")
+        print(
+            f"request_id: {metadata.get('request_id')}, duration: {metadata.get('duration')} s"
+        )
         results = data["results"]
         alternatives = results["channels"][0]["alternatives"]
         for alt in alternatives:
