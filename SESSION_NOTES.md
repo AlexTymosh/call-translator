@@ -119,6 +119,7 @@
 - Тесты: 87 офлайн-тестов (было 51): настройки/провайдеры/`.env`-обновления, OpenRouter API (MockTransport, фатальная ошибка сбрасывается сменой настроек), имена файлов, парсинг журнала звонков, детект по фейковому UIA-дереву, вотчер, AEC (форма/тип + подавление синтетического эха), CallRecorder (WAV-заголовок, каналы, коллизии), RecordingController (авто/ручной/подавление/без микрофона/shutdown), транскрипция с направлением/контактом/«Вы:», user-side Deepgram, resolve_recording_dir.
 - Документация: README (диаграмма с двумя ветками, раздел Call recording, настройки, cost/privacy обновлены), `.env.example` (TRANSLATION_PROVIDER, OPENROUTER_*, USER_STST_LANGUAGE, RECORDING_DIR).
 - Проверено: `task ci` (ruff check/format + pytest 87 passed); headless/live прогон с реальным звонком Phone Link — НЕ проверено (нет звонка).
+- Закоммичено (`106f306`), ветка `feat/call-recording-settings` запушена, создан PR #3: https://github.com/AlexTymosh/call-translator/pull/3 — CI pass. Не мержить до реального тестового звонка.
 - Ruff: конфиг резолвится из AGENTS.md; BLE001 требует `exc_info=True`/`log.exception` в обработчике, SIM115 не любит присваивание `wave.open` (обходится фабрикой `_open_wave_writer`).
 
 **Следующий шаг (этап 8)**
