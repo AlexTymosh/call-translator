@@ -1,0 +1,8 @@
+* text=auto
+*.py text
+*.md text
+*.toml text
+*.lock text
+*.cmd text eol=crlf
+*.wav binary
+*.png binary

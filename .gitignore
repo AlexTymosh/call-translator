@@ -1,0 +1,30 @@
+# --- Secrets: never commit ---
+.env
+.env.*
+!.env.example
+*.pem
+*token*
+!**/*tokenize*
+
+# --- Private data: voice recordings and logs with call content ---
+recordings/
+logs/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# --- Virtual environment ---
+.venv/
+venv/
+
+# --- OS / editor junk ---
+Thumbs.db
+.DS_Store
+desktop.ini
+*.swp
+.idea/

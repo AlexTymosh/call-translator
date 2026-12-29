@@ -1,0 +1,17 @@
+[project]
+name = "call-translator"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "av<19",
+    "faster-whisper>=1.2.1",
+    "httpx>=0.29.0",
+    "numpy==2.2.6",
+    "soundcard>=0.4.6",
+    "websockets>=17.4",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+]
