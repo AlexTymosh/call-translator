@@ -3,7 +3,10 @@
 import argparse
 import asyncio
 import json
+import logging
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -224,25 +227,68 @@ def test_downampler_clips_to_int16() -> None:
     assert samples.max() == 32767
 
 
+def test_downampler_keeps_normalized_live_audio_audible() -> None:
+    """Live audio is a normalized float signal; int16 output must keep its level."""
+    downsampler = lt.Downampler()
+    t = np.arange(4800) / lt.SRC_RATE
+    mono = 0.25 * np.sin(2 * np.pi * 440 * t)
+    out = downsampler.process(mono)
+    samples = np.frombuffer(out, dtype="<i2")
+    assert samples.size == 1600
+    assert int(np.max(np.abs(samples.astype(np.int32)))) > 5000
+
+
+def test_downampler_converts_normalized_amplitude() -> None:
+    downsampler = lt.Downampler()
+    out = downsampler.process(np.full(4800, 0.5))
+    samples = np.frombuffer(out, dtype="<i2")
+    assert samples.size == 1600
+    assert abs(int(samples[0]) - 16384) <= 1
+
+
 # ---------------------------------------------------------------------------
 # Transcript writer
 # ---------------------------------------------------------------------------
 
 
-def test_transcript_writer_creates_file_with_header(tmp_path: Path) -> None:
+def test_transcript_writer_is_lazy_until_first_prompt(tmp_path: Path) -> None:
     writer = lt.TranscriptWriter(tmp_path / "transcripts", lt.Settings(), UIStub())
-    writer.start()
+    writer.prepare()
+    assert writer.path is None
+    assert (tmp_path / "transcripts").is_dir()
+
+
+def test_transcript_writer_creates_file_with_conversation_start(tmp_path: Path) -> None:
+    writer = lt.TranscriptWriter(tmp_path / "transcripts", lt.Settings(), UIStub())
+    started = datetime(2026, 12, 29, 18, 36, 55)
+    writer.ensure_started(started)
     assert writer.path is not None
+    assert writer.path.name == "call_2026-12-29_183655.md"
     assert writer.path.exists()
     content = writer.path.read_text(encoding="utf-8")
     assert "Транскрипция звонка" in content
+    assert "Начало разговора: 29.12.2026 18:36:55" in content
     assert "Deepgram" in content
     assert "OpenAI" in content
 
 
+def test_transcript_writer_first_pair_sets_start_time(tmp_path: Path) -> None:
+    ui = UIStub()
+    writer = lt.TranscriptWriter(tmp_path, lt.Settings(), ui)
+    writer.write_pair("Hello", "Привет")
+    assert writer.path is not None
+    started = writer.started_at
+    assert started is not None
+    assert writer.path.name == f"call_{started:%Y-%m-%d_%H%M%S}.md"
+    assert f"Начало разговора: {started:%d.%m.%Y %H:%M:%S}" in writer.path.read_text(
+        encoding="utf-8"
+    )
+    assert any("Транскрипция сохраняется в" in msg for _kind, msg in ui.statuses)
+
+
 def test_transcript_writer_appends_pairs(tmp_path: Path) -> None:
     writer = lt.TranscriptWriter(tmp_path, lt.Settings(), UIStub())
-    writer.start()
+    writer.ensure_started()
     writer.write_pair("Hello", "Привет")
     writer.write_pair("Bye", "Пока")
     content = writer.path.read_text(encoding="utf-8")
@@ -256,7 +302,7 @@ def test_transcript_writer_reports_failure_once(tmp_path: Path) -> None:
     ui = UIStub()
     writer = lt.TranscriptWriter(tmp_path, lt.Settings(), ui)
     writer.failed = True  # simulate an earlier failure
-    writer.start()
+    writer.ensure_started()
     writer.write_pair("Hello", "Привет")
     assert writer.path is None
     assert ui.statuses == []
@@ -265,11 +311,171 @@ def test_transcript_writer_reports_failure_once(tmp_path: Path) -> None:
 def test_transcript_writer_write_error_warns_and_disables(tmp_path: Path) -> None:
     ui = UIStub()
     writer = lt.TranscriptWriter(tmp_path, lt.Settings(), ui)
-    writer.start()
+    writer.ensure_started()
     writer.path = tmp_path / "no_such_dir" / "call.md"  # force an OSError
     writer.write_pair("Hello", "Привет")
     assert writer.failed
     assert any(kind == "warn" for kind, _ in ui.statuses)
+
+
+# ---------------------------------------------------------------------------
+# Folder buttons, logging and audio source helpers
+# ---------------------------------------------------------------------------
+
+
+def test_open_folder_creates_missing_dir_and_opens_it(tmp_path, monkeypatch) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(lt.sys, "platform", "win32")
+    monkeypatch.setattr(lt.os, "startfile", opened.append, raising=False)
+    ui = UIStub()
+    folder = tmp_path / "transcripts"
+    lt.open_folder(folder, ui)
+    assert folder.is_dir()
+    assert opened == [str(folder)]
+    assert ui.statuses == []
+
+
+def test_open_folder_reports_error(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(lt.sys, "platform", "win32")
+
+    def fail(_path: str) -> None:
+        raise OSError("no shell")
+
+    monkeypatch.setattr(lt.os, "startfile", fail, raising=False)
+    ui = UIStub()
+    lt.open_folder(tmp_path, ui)
+    assert any(kind == "error" and "папку" in msg for kind, msg in ui.statuses)
+
+
+def test_setup_logging_writes_details_to_file(tmp_path: Path) -> None:
+    root = logging.getLogger()
+    saved = list(root.handlers)
+    for handler in saved:
+        root.removeHandler(handler)
+    try:
+        log_path = lt.setup_logging(tmp_path)
+        lt.log.info("diagnostic-marker")
+        for handler in root.handlers:
+            handler.flush()
+        content = log_path.read_text(encoding="utf-8")
+        assert "INFO live_translate: diagnostic-marker" in content
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        for handler in saved:
+            root.addHandler(handler)
+
+
+def test_setup_logging_skips_console_when_stdout_is_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = logging.getLogger()
+    saved = list(root.handlers)
+    for handler in saved:
+        root.removeHandler(handler)
+    try:
+        monkeypatch.setattr(lt.sys, "stdout", None)
+        log_path = lt.setup_logging(tmp_path)
+        assert all(isinstance(h, logging.FileHandler) for h in root.handlers)
+        lt.log.warning("hidden-window-warning")
+        for handler in root.handlers:
+            handler.flush()
+        assert "hidden-window-warning" in log_path.read_text(encoding="utf-8")
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        for handler in saved:
+            root.addHandler(handler)
+
+
+def test_live_capture_drain_returns_queued_chunks() -> None:
+    stop = threading.Event()
+    capture = lt.LiveAudioCapture(None, stop, threading.Event())
+    mono = np.zeros(4800)
+    capture.queue.put(("Speakers", mono, -180.0))
+    batch = capture.drain()
+    assert len(batch) == 1
+    assert batch[0][0] == "Speakers"
+    assert capture.drain() == []
+
+
+def test_live_capture_drain_keeps_latest_chunk_per_device() -> None:
+    stop = threading.Event()
+    capture = lt.LiveAudioCapture(None, stop, threading.Event())
+    old = np.full(4800, 0.1)
+    new = np.full(4800, 0.2)
+    other = np.full(4800, 0.3)
+    capture.queue.put(("Speakers A", old, -20.0))
+    capture.queue.put(("Speakers B", other, -10.0))
+    capture.queue.put(("Speakers A", new, -14.0))
+    batch = capture.drain()
+    assert len(batch) == 2
+    by_name = {name: (mono, db) for name, mono, db in batch}
+    assert np.array_equal(by_name["Speakers A"][0], new)
+    assert by_name["Speakers A"][1] == -14.0
+    assert np.array_equal(by_name["Speakers B"][0], other)
+
+
+class FakeLoopbackMic:
+    """Minimal loopback microphone double for capture monitor tests."""
+
+    def __init__(self, mic_id: str, name: str) -> None:
+        self.id = mic_id
+        self.name = name
+
+
+def test_live_capture_monitor_adds_devices_without_duplicates() -> None:
+    mic_a = FakeLoopbackMic("id-a", "Speakers A")
+    mic_b = FakeLoopbackMic("id-b", "Hands-Free B")
+    stop = threading.Event()
+    capture = lt.LiveAudioCapture(None, stop, threading.Event())
+    capture.SCAN_INTERVAL_S = 0.01
+    scans: list[int] = []
+    lock = threading.Lock()
+    b_started = threading.Event()
+    started: dict[str, int] = {}
+
+    def find_mics() -> list:
+        with lock:
+            scans.append(1)
+            count = len(scans)
+        if count == 1:
+            return [mic_a]
+        if count == 2:
+            return [mic_a, mic_b]
+        if count == 3:
+            return []  # transient enumeration gap while recorders are alive
+        return [mic_a, mic_b]
+
+    def fake_capture_loop(mic) -> None:
+        with lock:
+            started[mic.id] = started.get(mic.id, 0) + 1
+        if mic.id == mic_b.id:
+            b_started.set()
+        stop.wait()
+
+    capture._find_mics = find_mics
+    capture._capture_loop = fake_capture_loop
+    monitor = threading.Thread(target=capture._monitor_loop, daemon=True)
+    try:
+        monitor.start()
+        assert b_started.wait(timeout=2)
+        deadline = time.monotonic() + 2
+        while len(scans) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with lock:
+            assert len(scans) >= 4
+        assert capture.active_names() == ["Hands-Free B", "Speakers A"]
+        assert set(capture._threads) == {mic_a.id, mic_b.id}
+        assert started == {mic_a.id: 1, mic_b.id: 1}
+    finally:
+        stop.set()
+        monitor.join(timeout=2)
+        for thread in list(capture._threads.values()):
+            thread.join(timeout=2)
+    assert not monitor.is_alive()
 
 
 # ---------------------------------------------------------------------------
