@@ -71,7 +71,23 @@
 - Проверено после публикации: `gh repo view` (PUBLIC, описание на месте); удалённое содержимое корня — 11 элементов, `.env`/`recordings/`/`logs/`/`.venv` отсутствуют; секреты не утекли.
 - Итог этапа: код, README, MIT-лицензия, `.gitignore`, `.env.example` опубликованы; API-ключи остались только в локальном `.env`.
 
+**Этап 6 — UI, пауза, транскрипции, тесты и CI (29.12.2026)**
+- `scripts/live_translate.py` переписан: тёмное окно с логотипом (`assets/logo.png`, 1024×1024, сконвертирован из WebP через PyAV), шапка с кнопками «Пауза/Продолжить» и «Очистить», статус-бар с цветным индикатором и уровнем входа, субтитры RU + EN, черновик распознавания.
+- Пауза: захват останавливается, Deepgram-соединение закрывается (`CloseStream`), при продолжении — новое подключение. Закрытие окна завершает процесс.
+- Транскрипции: `TranscriptWriter` пишет `call_YYYY-MM-DD_HHMMSS.md` (RU + EN, время) в `transcripts/` проекта; папка меняется `--transcript-dir` или `TRANSCRIPT_DIR` в `.env` (относительный путь — от корня проекта).
+- Исправлены баги: `Downampler` терял остаток <3 отсчётов на коротких чанках; sender не замечал паузу при пустой очереди; ошибка Deepgram «кредит исчерпан» вызывала переподключение вместо остановки; гонка при обновлении списка субтитров из фонового потока.
+- Добавлены: `tests/` (40 офлайн-тестов: env/settings, ошибки OpenAI, Responses API, Downampler, TranscriptWriter, пути транскрипций, Deepgram-сессия с фейковым WS: финалы, пауза, фатальная ошибка, reconnect после паузы; Translator через `httpx.MockTransport`), `Taskfile.yml` (`lint`, `format`, `format:check`, `test`, `ci`), `.github/workflows/ci.yml` (windows-latest: ruff check/format + pytest), `start_translator.cmd` (CRLF UTF-8, переходит в папку проекта), dev-зависимости `pytest>=8.3`, `ruff>=0.17.8`, обновлён `uv.lock`.
+- Обновлены `.gitignore` (`transcripts/`), `.env.example` (`TRANSCRIPT_DIR`), `README.md`, `AGENTS.md`.
+- Проверено (29.12.2026): `task ci` — exit 0 (ruff check чисто, ruff format --check чисто, 40 passed); `uv lock --check` ок; `scripts/live_translate.py --check` — оба ключа приняты; headless-прогон на `recordings\call_test.wav` — перевод и запись Markdown-транскрипции работают; TkUI создаётся, логотип грузится (header 32 px, icon 128 px), кнопка паузы переключает состояние; `start_translator.cmd --list-devices` работает из своей папки.
+- Причина ошибки запуска у пользователя: команда `.\.venv\Scripts\python.exe scripts\live_translate.py` выполнялась из `C:\Users\61706`, где `.venv` нет; запускать из папки проекта или через `start_translator.cmd`.
+
+**Следующий шаг**
+- Закоммитить этап 6 в ветку `feature/ui-transcripts-ci`, запушить и открыть PR (пуш и настройка защиты `main` могут быть заблокированы политикой opencode.jsonc — тогда команды выполнит пользователь).
+- Настроить защиту `main`: PR обязателен, required status check `ci` (workflow CI), запрет force-push и удаления ветки.
+- Проверить окно и паузу на реальном звонке; при необходимости — косметика UI.
+
 **Открытые вопросы и риски**
 - Phone Link может направлять звук не на default-устройство — при тишине перебрать устройства (`--list`, `--source`).
 - Phone Link не даёт надёжно озвучивать ответы (TTS): полный режим, вероятно, через Twilio pay-as-you-go + локальный бэкенд + Cloudflare Tunnel (Render Free засыпает).
-- Ключи ИИ (Deepgram/LLM/TTS) ещё не выбраны; у Алекса есть OpenAI для сайта, Deepgram даёт $200 кредита.
+- Транскрипции содержат текст звонков — хранятся только локально, в `.gitignore`.
+- `start_translator.cmd` рассчитан на `cmd.exe` с `chcp 65001`; файл должен оставаться в CRLF.

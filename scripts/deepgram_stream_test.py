@@ -72,7 +72,9 @@ async def run(audio: Path, model: str) -> int:
     pcm = wav_to_pcm16_mono_16k(audio)
     bytes_per_chunk = OUT_RATE * CHUNK_MS // 1000 * 2  # 16-bit -> 2 bytes
     chunks = [pcm[i : i + bytes_per_chunk] for i in range(0, len(pcm), bytes_per_chunk)]
-    print(f"Streaming {len(pcm) / 2 / OUT_RATE:.1f} s of audio as {len(chunks)} chunks ({CHUNK_MS} ms each)")
+    print(
+        f"Streaming {len(pcm) / 2 / OUT_RATE:.1f} s of audio as {len(chunks)} chunks ({CHUNK_MS} ms each)"
+    )
 
     params = (
         f"?model={model}&language=en&punctuate=true&smart_format=true"
@@ -95,12 +97,26 @@ async def run(audio: Path, model: str) -> int:
                     if msg_type == "Results":
                         alt = data["channel"]["alternatives"][0]
                         flag = "FINAL" if data.get("is_final") else "interim"
-                        speech_end = data.get("from") or data.get("start", 0) + data.get("duration", 0)
-                        latency = elapsed - float(speech_end) if data.get("is_final") else None
-                        suffix = f"  (audio_end={speech_end:.2f}s, +{latency:.2f}s wall)" if latency else ""
-                        print(f"[{elapsed:6.2f}s] {flag:7s} {alt.get('transcript', '')!r}{suffix}")
+                        speech_end = data.get("from") or data.get(
+                            "start", 0
+                        ) + data.get("duration", 0)
+                        latency = (
+                            elapsed - float(speech_end)
+                            if data.get("is_final")
+                            else None
+                        )
+                        suffix = (
+                            f"  (audio_end={speech_end:.2f}s, +{latency:.2f}s wall)"
+                            if latency
+                            else ""
+                        )
+                        print(
+                            f"[{elapsed:6.2f}s] {flag:7s} {alt.get('transcript', '')!r}{suffix}"
+                        )
                     elif msg_type == "Metadata":
-                        print(f"[{time.monotonic() - started:6.2f}s] metadata: model={data.get('model') or data.get('model_info', {}).get('name')}")
+                        print(
+                            f"[{time.monotonic() - started:6.2f}s] metadata: model={data.get('model') or data.get('model_info', {}).get('name')}"
+                        )
                     elif msg_type == "UtteranceEnd":
                         print(f"[{time.monotonic() - started:6.2f}s] UtteranceEnd")
                     elif msg_type == "Error":
@@ -115,13 +131,17 @@ async def run(audio: Path, model: str) -> int:
             await ws.send(chunk)
             await asyncio.sleep(CHUNK_MS / 1000)
         await ws.send(json.dumps({"type": "CloseStream"}))
-        print(f"[{time.monotonic() - started:6.2f}s] CloseStream sent, waiting for remaining results...")
+        print(
+            f"[{time.monotonic() - started:6.2f}s] CloseStream sent, waiting for remaining results..."
+        )
 
         try:
             await asyncio.wait_for(recv_task, timeout=10)
         except TimeoutError:
             recv_task.cancel()
-    print(f"Total wall time: {time.monotonic() - started:.2f} s (audio: {len(pcm) / 2 / OUT_RATE:.1f} s)")
+    print(
+        f"Total wall time: {time.monotonic() - started:.2f} s (audio: {len(pcm) / 2 / OUT_RATE:.1f} s)"
+    )
     return 0
 
 

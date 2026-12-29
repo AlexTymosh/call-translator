@@ -1,0 +1,26 @@
+version: "3"
+
+tasks:
+  lint:
+    desc: "Ruff: линтинг кода"
+    cmds:
+      - uv run ruff check scripts tests
+
+  format:
+    desc: "Ruff: автоформатирование"
+    cmds:
+      - uv run ruff format scripts tests
+
+  format:check:
+    desc: "Ruff: проверка форматирования без изменений"
+    cmds:
+      - uv run ruff format --check scripts tests
+
+  test:
+    desc: "Pytest: юнит-тесты"
+    cmds:
+      - uv run pytest -q
+
+  ci:
+    desc: "Все проверки CI: линтинг, формат, тесты"
+    deps: [lint, format:check, test]
