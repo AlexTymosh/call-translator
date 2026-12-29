@@ -11,7 +11,8 @@
 - Python 3.12, менеджер зависимостей — `uv` (`pyproject.toml`, `uv.lock`), окружение `.venv`.
 - Запуск команд: `uv run ...` или `.\.venv\Scripts\python.exe ...`.
 - Проверки: `task ci` (ruff check + ruff format --check + pytest) или напрямую `uv run ruff check scripts tests`, `uv run ruff format --check scripts tests`, `uv run pytest -q`. Линтер/форматтер — Ruff (dev-группа).
-- Комментарии в коде и docstrings — на английском; ответы и документация для Алекса — на русском.
+- Комментарии в коде, docstrings, README и публичные описания на GitHub (PR, коммиты, описание репозитория) — на английском; ответы в сессиях и внутренние заметки (`SESSION_NOTES.md`, `AGENTS.md`) — на русском. UI и консольные сообщения приложения — на русском.
+- Заголовки PR и коммитов — на английском в формате Conventional Commits с эмодзи (`✨ feat(scope): summary`), не длиннее 72 символов (цель — до 50); подробности — в description. При squash — давать готовый текст squash-коммита (заголовок + description) на английском.
 - Новые зависимости согласовывать. На Windows включён Smart App Control: `numpy==2.2.6` закреплён, более новые версии блокируются.
 - Секреты только в локальном `.env` (не коммитить); `.env.example` — можно.
 - Транскрипции звонков — в `transcripts/` (в `.gitignore`); папка настраивается `TRANSCRIPT_DIR` или `--transcript-dir`.
