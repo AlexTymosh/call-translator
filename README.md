@@ -1,6 +1,6 @@
 # call-translator
 
-Local application for translating phone calls in real time: the caller's English speech is recognized and shown on screen as large Russian text. It works on top of **Phone Link** (Windows ↔ Android) calls: the call's system audio is captured via WASAPI loopback, transcribed with Deepgram streaming STT and translated with OpenAI.
+Local application for translating phone calls in real time: the caller's English speech is recognized and shown on screen as large Russian text. It works on top of **Phone Link** (Windows ↔ Android) calls: the call's system audio is captured via WASAPI loopback from every active output device, transcribed with Deepgram streaming STT and translated with OpenAI.
 
 The application UI and console messages are in Russian (the tool is for a Russian-speaking user); code, comments and documentation are in English.
 
@@ -71,13 +71,16 @@ The window is always on top and uses a dark theme:
 
 - header: logo, title, **Pause / Resume** and **Clear** buttons;
 - status bar: colored indicator (connection, errors), status text and input level meter;
-- subtitle area: Russian translations in large text, English source in small gray text, live interim recognition at the bottom.
+- subtitle area: Russian translations in large text, English source in small gray text, live interim recognition at the bottom;
+- footer: **Транскрипции** (opens the transcript folder) and **Логи** (opens the log folder) buttons.
 
 **Pause** stops audio capture and closes the Deepgram connection (no audio is sent or billed while paused). **Resume** reconnects to Deepgram and continues translation. Closing the window exits the app.
 
+In live mode the app monitors every active WASAPI loopback endpoint every 2 seconds and uses the loudest chunk for each 100 ms frame. Phone Link can route call audio to a non-default endpoint (for example a Bluetooth hands-free device that only appears during a call); such endpoints are picked up automatically. If the filtered `--device` option is given, only matching endpoints are captured.
+
 ## Transcript saving
 
-Every call is saved to a Markdown file `call_YYYY-MM-DD_HHMMSS.md`: a header (date, models) and pairs of "time — translation RU / source EN".
+A call transcript is saved to a Markdown file `call_YYYY-MM-DD_HHMMSS.md` created when the first phrase is recognized, so its name and header contain the **conversation start date and time** (`- Начало разговора: DD.MM.YYYY HH:MM:SS`). The header also lists the models, followed by pairs of "time — translation RU / source EN".
 
 The folder is chosen in this order:
 
@@ -87,9 +90,17 @@ The folder is chosen in this order:
 
 Transcript files contain call text and are listed in `.gitignore`.
 
-## Error notifications
+## Logging and error notifications
 
-All errors are shown in the window's status bar (and written to `logs/`):
+Every run writes a detailed log file `logs/live_YYYYMMDD_HHMMSS.log`:
+
+- startup settings (models, key presence, transcript folder and log path, no secrets);
+- discovered loopback endpoints, capture open/close/failure events (including devices that appear or disappear during a call);
+- audio diagnostics every 5 seconds: chunks, average/max dBFS, peak, active source and per-device levels;
+- Deepgram connections, audio seconds sent, final transcripts and socket events;
+- translation calls and transcript creation/write events.
+
+All user-facing errors are shown in the window's status bar (and written to the log):
 
 - **OpenAI budget/quota exhausted** (429 insufficient_quota) — translation stops with an explanation;
 - **model retired** (404) — hint to update `OPENAI_MODEL` in `.env`;
@@ -98,10 +109,10 @@ All errors are shown in the window's status bar (and written to `logs/`):
 - **Deepgram credit exhausted** (402 / balance messages);
 - **connection drops** — Deepgram reconnects automatically (up to 5 attempts), OpenAI retries requests with a delay;
 - **no network/DNS** — clear message, no tracebacks;
-- **input silence for 20+ s** — hint: is the call going through the PC? is the right output device selected?
+- **input silence for 20+ s** — hint: is the call going through the PC? the log lists the monitored output devices and their levels;
 - any unexpected exceptions — with the error text and a log entry.
 
-After a fatal error, translation stops until the app is restarted, to avoid spamming.
+After a fatal error, translation stops until the app is restarted, to avoid spamming. Use the **Логи** button in the window to open the log folder.
 
 ## Cost
 
@@ -139,7 +150,7 @@ Commit and PR titles follow Conventional Commits with an emoji, e.g. `✨ feat(a
 
 ## Project structure
 
-- `scripts/live_translate.py` — main pipeline (capture → Deepgram → OpenAI → subtitles), window, pause, transcripts
+- `scripts/live_translate.py` — main pipeline (all-output loopback capture → Deepgram → OpenAI → subtitles), window, pause, transcripts, logging
 - `start_translator.cmd` — launcher from any folder (switches to the project folder)
 - `assets/logo.png` — window logo
 - `tests/` — offline unit tests
@@ -155,7 +166,7 @@ Commit and PR titles follow Conventional Commits with an emoji, e.g. `✨ feat(a
 
 - Windows 11 with Smart App Control enabled: `numpy` newer than 2.2.6 is blocked by policy; the version is pinned to `numpy==2.2.6`.
 - `faster-whisper==1.2.1` is incompatible with `av==19.x`; the version is pinned to `av<19` (currently 18.1.1).
-- Capture is only possible from output devices Windows sees (PC speakers; a Bluetooth headset as "Headphones" does not provide loopback for other audio).
+- Capture is only possible from output devices Windows sees: calls must be handled through Phone Link on the PC (or the call audio must be played through a PC output device). The app monitors all active output endpoints; the `logs/` file records which devices were found and their levels during a call.
 
 ## License
 
