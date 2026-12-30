@@ -45,7 +45,7 @@ All commands below are run from the project folder (where `pyproject.toml` and `
 
 ```powershell
 .\start_translator.cmd                        # live call via Phone Link
-.\start_translator.cmd --test-file recordings\call_test.wav   # demo on a recording
+.\start_translator.cmd --test-file "$env:USERPROFILE\Documents\call-translator\recordings\call_test.wav"   # demo on a recording
 ```
 
 Or directly:
@@ -58,7 +58,7 @@ Or directly:
 .\.venv\Scripts\python.exe scripts\live_translate.py --list-devices
 
 # 2) Demo on a saved recording (subtitle window, no call)
-.\.venv\Scripts\python.exe scripts\live_translate.py --test-file recordings\call_test.wav
+.\.venv\Scripts\python.exe scripts\live_translate.py --test-file "$env:USERPROFILE\Documents\call-translator\recordings\call_test.wav"
 
 # 3) Live call via Phone Link: start the app and make/receive a call
 .\.venv\Scripts\python.exe scripts\live_translate.py
@@ -70,18 +70,41 @@ Or directly:
 # Custom recording folder: --recording-dir D:\call_recordings
 ```
 
+The test recording now lives in the data folder: `Documents\call-translator\recordings\call_test.wav`.
+
+## Automatic call sessions (no manual buttons needed)
+
+On startup the app sits in a **free standby mode**: loopback audio is monitored locally, but no Deepgram connection is open, so nothing is billed while you wait.
+
+- **Auto start**: a session (stereo recording + both Deepgram streams + translation) starts as soon as the caller's speech is detected in the loopback (3 loud chunks in a row ≈ 300 ms). Up to 2 seconds before the start is kept as pre-roll, so the first phrase is not lost. A detected Phone Link call starts the session even before speech.
+- **Auto stop**: when the call ends, or after **120 seconds of silence** (`IDLE_STOP_SECONDS` in `.env`), the recording is finalized and both Deepgram streams are closed — the app returns to standby. The status bar shows a countdown while waiting.
+- New speech after an auto-stop starts a new session and a new recording file.
+- The **⏺ Запись** button and **Pause** still override everything manually.
+
+Note: any system sound played on the PC (music, videos) can trigger a session — start the app when you actually expect a call, or pause it otherwise.
+
 The window is always on top and uses a dark theme:
 
 - header: logo, title, **⚙ Settings**, **⏺ Запись** (record), **Pause / Resume** and **Clear** buttons;
-- status bar: colored indicator (connection, errors), status text and input level meter;
+- status bar: colored indicator (connection, errors), status text, caller level meter and a small mic level meter (visible while recording);
 - chat area (scrollable): caller messages on the left (Russian translation in large text, English source in small gray text), **your messages as bubbles on the right**; live interim recognition is shown at the bottom — the caller's draft on the left, yours on the right;
-- footer: **Транскрипции** (opens the transcript folder) and **Логи** (opens the log folder) buttons.
+- footer: **📂 Папка звонков** (opens the data folder) and **Логи** (opens the log folder) buttons.
 
 **Pause** stops audio capture and closes the Deepgram connection (no audio is sent or billed while paused). **Resume** reconnects to Deepgram and continues translation. Closing the window exits the app.
 
-**⚙ Settings** opens a dialog to choose the translation provider (OpenAI — default, or OpenRouter), the model for each provider and the OpenRouter API key. Changes are saved to the local `.env` (never committed) and applied to the running app immediately; a fatal translation error is cleared when settings change.
+**⚙ Settings** opens a dialog to choose the translation provider (OpenAI — default, or OpenRouter), the Deepgram/OpenAI/OpenRouter models and the OpenRouter API key, plus the **microphone** used to record your voice. Model lists are **downloaded from the provider APIs** with the ↻ button (and cached in the local `.model_cache.json` for offline use) — no manual typing needed, though a manually entered value is still accepted. Changes are saved to the local `.env` (never committed) and applied to the running app immediately; a fatal translation error is cleared when settings change.
 
 In live mode the app monitors every active WASAPI loopback endpoint every 2 seconds and uses the loudest chunk for each 100 ms frame. Phone Link can route call audio to a non-default endpoint (for example a Bluetooth hands-free device that only appears during a call); such endpoints are picked up automatically. If the filtered `--device` option is given, only matching endpoints are captured.
+
+## Call data folder
+
+All private call data lives outside the repository, in **`Documents\call-translator`** (the real Documents folder, OneDrive-aware):
+
+- `recordings\` — stereo WAV call recordings;
+- `transcripts\` — Markdown transcripts;
+- `logs\` — detailed logs per run (they also contain recognized phrases).
+
+The folder is created automatically; on the first run the app **moves** any existing `recordings/`, `transcripts/`, `logs/` files from the project folder there. `DATA_DIR` in `.env` overrides the root; the **📂 Папка звонков** button opens it. Everything inside is gitignored and never committed.
 
 ## Call recording
 
@@ -90,19 +113,19 @@ When a call is recorded, a stereo WAV file (48 kHz, 16-bit) is written:
 - **L channel** — the caller (loopback signal, the same one used for translation);
 - **R channel** — your microphone after acoustic echo cancellation (WebRTC AEC3 with the loopback as the far-end reference).
 
-Recording starts automatically when an active Phone Link call is detected (the app polls the Phone Link window via UI Automation every 2 seconds; the call direction and contact name are taken from its call journal) and stops when the call ends. The **⏺ Запись** button toggles recording manually at any time.
+Recording starts automatically as part of a call session (see above): on detected caller speech or a detected Phone Link call, with ~2 s of pre-roll, and stops when the call ends or after the idle timeout. The **⏺ Запись** button toggles recording manually at any time. When a Phone Link call is detected, the call direction and contact name are taken from its call journal (UI Automation polling every 2 s) and end up in the file name and the transcript header.
 
-Files are named `call_YYYY-MM-DD_HHMMSS_направление_контакт.wav` (e.g. `call_2026-12-29_190800_исходящий_Людмила_Любимая.wav`); if the call is not detected, the direction/contact parts are omitted and a counter avoids overwriting. While recording is active, your speech is also recognized (a second Deepgram stream, `language=multi` by default — configure with `USER_STT_LANGUAGE`) and shown as your bubbles on the right.
+Files are named `call_YYYY-MM-DD_HHMMSS_направление_контакт.wav` (e.g. `call_2026-12-29_190800_исходящий_Людмила_Любимая.wav`); if the call is not detected, the direction/contact parts are omitted and a counter avoids overwriting. While a session is active, your speech is also recognized (a second Deepgram stream, `language=multi` by default — configure with `USER_STT_LANGUAGE`) and shown as your bubbles on the right; the small mic level meter in the status bar shows your microphone level.
 
-The microphone is captured via `winmm` (`waveIn*`): the `soundcard` library cannot open the USB microphone on this machine. If the microphone is unavailable, the caller channel is still recorded and a warning is shown.
+The microphone is captured via `winmm` (`waveIn*`): the `soundcard` library cannot open the USB microphone on this machine. The device can be picked in the Settings dialog (`MIC_DEVICE` in `.env`); if the microphone is unavailable, the caller channel is still recorded and a warning is shown.
 
 The folder is chosen in this order:
 
 1. `--recording-dir <path>` command-line argument;
 2. `RECORDING_DIR` variable in `.env` (absolute path or relative to the project folder);
-3. default — `recordings/` in the project folder.
+3. default — `recordings\` in the call data folder.
 
-Recordings contain call audio and are listed in `.gitignore`.
+Recordings contain call audio and never leave the machine.
 
 ## Transcript saving
 
@@ -114,9 +137,9 @@ The folder is chosen in this order:
 
 1. `--transcript-dir <path>` command-line argument;
 2. `TRANSCRIPT_DIR` variable in `.env` (absolute path or relative to the project folder);
-3. default — `transcripts/` in the project folder.
+3. default — `transcripts\` in the call data folder.
 
-Transcript files contain call text and are listed in `.gitignore`.
+Transcript files contain call text and never leave the machine.
 
 ## Logging and error notifications
 
@@ -146,14 +169,15 @@ After a fatal error, translation stops until the app is restarted or the setting
 
 ## Cost
 
-- Deepgram Nova-3 streaming: ~$0.0048/min (from the starting credit); while recording is active the user's microphone adds a second stream, so both voices are billed (~2× during a call with recording)
+- **Standby is free**: while waiting for a call no Deepgram connection is open, and sessions auto-stop after 120 s of silence, so the balance is spent only while someone is actually talking.
+- Deepgram Nova-3 streaming: ~$0.0048/min (from the starting credit); during a session both voices are streamed (caller + microphone), so a session costs ~2×
 - OpenAI gpt-6-luna: ~1–3 cents per hour of conversation; OpenRouter models are billed per the selected model's pricing (pay-as-you-go)
 - Recommendation: set a monthly budget limit on platform.openai.com (e.g. $5)
 
 ## Privacy
 
-- Call audio is recorded (both voices) while recording is active, and saved locally to `recordings/`; call text is saved locally to `transcripts/` (both folders are configurable). `.env` with keys, `recordings/`, `logs/` and `transcripts/` are in `.gitignore`.
-- While recording is active, the caller's voice and your voice are sent to Deepgram (STT); recognized text is sent to OpenAI or OpenRouter (translation). Keep this in mind for sensitive calls — recording can be stopped with the **⏺ Запись** button.
+- Call audio is recorded (both voices) during a session and saved locally to `Documents\call-translator\recordings`; call text is saved locally to `transcripts\`; logs (which include recognized phrases) are saved to `logs\` — all inside the data folder outside the repository. `.env` with keys, the data folders and `.model_cache.json` are gitignored, and a test guards that no recording/transcript/log file is ever tracked by git.
+- During a session the caller's voice and your voice are sent to Deepgram (STT); recognized text is sent to OpenAI or OpenRouter (translation). Keep this in mind for sensitive calls — recording can be stopped with the **⏺ Запись** button.
 - Local offline recognition option: `scripts/transcribe_file.py` (faster-whisper) — a fallback path without internet.
 
 ## Development and checks
