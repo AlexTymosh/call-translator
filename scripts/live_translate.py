@@ -31,18 +31,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import json
 import logging
 import math
 import os
 import queue
+import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import wave
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
@@ -54,7 +57,8 @@ import websockets
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOGO_GLOB = PROJECT_ROOT / "assets" / "logo.*"
-DEFAULT_TRANSCRIPT_DIR = PROJECT_ROOT / "transcripts"
+ENV_PATH = PROJECT_ROOT / ".env"
+MODEL_CACHE_PATH = PROJECT_ROOT / ".model_cache.json"
 
 # Audio format expected by Deepgram: 16 kHz mono 16-bit PCM.
 SRC_RATE = 48_000
@@ -66,10 +70,40 @@ FRAMES_PER_CHUNK = SRC_RATE * CHUNK_MS // 1000  # 4800 frames at 48 kHz
 DEEPGRAM_WS = "wss://api.deepgram.com/v1/listen"
 DEEPGRAM_PROJECTS_URL = "https://api.deepgram.com/v1/projects"
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
+DEFAULT_OPENROUTER_MODEL = "openai/gpt-4o-mini"
+PROVIDER_LABELS = {"openai": "OpenAI", "openrouter": "OpenRouter"}
+PROVIDER_MODELS = {
+    "openai": ["gpt-6-luna", "gpt-6.1-terra"],
+    "openrouter": [
+        "openai/gpt-4o-mini",
+        "openai/gpt-4o",
+        "anthropic/claude-3.5-haiku",
+        "google/gemini-2.5-flash",
+    ],
+}
+DIRECTION_LABELS = {
+    "incoming": "входящий",
+    "outgoing": "исходящий",
+    "missed": "пропущенный",
+}
+DIRECTION_HEADER_LABELS = {
+    "incoming": "Входящий",
+    "outgoing": "Исходящий",
+    "missed": "Пропущенный",
+}
 
 SOUND_DB_THRESHOLD = -55.0  # above this level we consider the caller audible
 SILENCE_WARN_AFTER_S = 20.0  # warn the user if the caller is silent this long
 SILENCE_WARN_REPEAT_S = 60.0
+
+# Call session detection: local, free (no Deepgram cost while idle).
+SPEECH_START_DB = -45.0  # peak dB of a chunk counted as possible speech start
+SPEECH_START_CHUNKS = 3  # consecutive loud chunks (~300 ms) confirm a session
+SPEECH_ACTIVE_DB = -60.0  # peak dB keeping an active session alive
+PREROLL_SECONDS = 2.0  # loopback audio kept before the session starts
+DEFAULT_IDLE_STOP_SECONDS = 120.0  # stop the session after this much silence
 
 SYSTEM_PROMPT = (
     "You are a live interpreter for a phone call. The caller speaks English; "
@@ -137,6 +171,65 @@ def db_of(mono: np.ndarray) -> float:
     return 20 * math.log10(max(rms, 1e-9))
 
 
+def peak_db_of(mono: np.ndarray) -> float:
+    """Return the peak dBFS of a chunk (-180 for digital silence)."""
+    if len(mono) == 0:
+        return -180.0
+    peak = float(np.max(np.abs(mono)))
+    return 20 * math.log10(max(peak, 1e-9))
+
+
+def documents_dir() -> Path:
+    """Return the user's Documents folder (Known Folder API, OneDrive-aware)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", ctypes.c_ulong),
+                    ("Data2", ctypes.c_ushort),
+                    ("Data3", ctypes.c_ushort),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            # FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-3C2184633114}
+            folder_id = _GUID(
+                0xFDD39AD0,
+                0x238F,
+                0x46AF,
+                (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x3C, 0x21, 0x84, 0x63, 0x31, 0x14),
+            )
+            pointer = ctypes.c_wchar_p()
+            result = ctypes.windll.shell32.SHGetKnownFolderPath(
+                ctypes.byref(folder_id), 0, None, ctypes.byref(pointer)
+            )
+            if result == 0 and pointer.value:
+                path = Path(pointer.value)
+                ctypes.windll.ole32.CoTaskMemFree(pointer)
+                return path
+            log.debug("documents: SHGetKnownFolderPath failed: %s", result)
+        except Exception:
+            log.debug("documents: known folder API unavailable", exc_info=True)
+    return Path.home() / "Documents"
+
+
+def default_data_dir() -> Path:
+    """Return the default root folder for all call data (Documents\\call-translator)."""
+    return documents_dir() / "call-translator"
+
+
+def resolve_data_dir(settings: Settings) -> Path:
+    """Resolve the call data root: .env DATA_DIR > Documents\\call-translator."""
+    raw = getattr(settings, "data_dir", "") or ""
+    if raw:
+        directory = Path(raw).expanduser()
+        if not directory.is_absolute():
+            directory = PROJECT_ROOT / directory
+        return directory
+    return default_data_dir()
+
+
 def open_folder(path: Path, ui: ConsoleUI | TkUI) -> None:
     """Create the folder if needed and open it in the system file manager."""
     folder = Path(path).expanduser()
@@ -154,36 +247,409 @@ def open_folder(path: Path, ui: ConsoleUI | TkUI) -> None:
         ui.set_status("error", f"Не удалось открыть папку: {exc}")
 
 
+def update_env_file(env_path: Path, updates: dict[str, str]) -> None:
+    """Update KEY=VALUE entries in .env, preserving comments and other lines."""
+    lines = (
+        env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    )
+    pending = dict(updates)
+    result: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.partition("=")[0].strip()
+            if key in updates:
+                result.append(f"{key}={pending.pop(key)}")
+                continue
+        result.append(line)
+    for key, value in pending.items():
+        result.append(f"{key}={value}")
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("\n".join(result) + "\n", encoding="utf-8")
+
+
+def apply_settings_changes(
+    env_path: Path,
+    settings: Settings,
+    provider: str,
+    openai_model: str,
+    openrouter_model: str,
+    openrouter_key: str,
+    deepgram_model: str | None = None,
+    mic_device: str | None = None,
+) -> None:
+    """Validate UI settings, write them to .env and update the live Settings."""
+    provider = provider if provider in PROVIDER_MODELS else "openai"
+    openai_model = openai_model.strip() or DEFAULT_OPENAI_MODEL
+    openrouter_model = openrouter_model.strip() or DEFAULT_OPENROUTER_MODEL
+    updates = {
+        "TRANSLATION_PROVIDER": provider,
+        "OPENAI_MODEL": openai_model,
+        "OPENROUTER_MODEL": openrouter_model,
+    }
+    if openrouter_key:
+        updates["OPENROUTER_API_KEY"] = openrouter_key
+    if deepgram_model is not None and deepgram_model.strip():
+        updates["DEEPGRAM_MODEL"] = deepgram_model.strip()
+    if mic_device is not None:
+        updates["MIC_DEVICE"] = mic_device.strip()
+    update_env_file(env_path, updates)
+    settings.provider = provider
+    settings.openai_model = openai_model
+    settings.openrouter_model = openrouter_model
+    if openrouter_key:
+        settings.openrouter_key = openrouter_key
+    if deepgram_model is not None and deepgram_model.strip():
+        settings.deepgram_model = deepgram_model.strip()
+    if mic_device is not None:
+        settings.mic_device = mic_device.strip()
+    settings.touch()
+    log.info(
+        "settings: provider=%s openai_model=%s openrouter_model=%s deepgram_model=%s "
+        "mic_device=%s openrouter_key=%s",
+        settings.provider,
+        settings.openai_model,
+        settings.openrouter_model,
+        settings.deepgram_model,
+        settings.mic_device or "<default>",
+        bool(settings.openrouter_key),
+    )
+
+
 @dataclass
 class Settings:
     """Runtime settings loaded from .env, with CLI overrides applied later."""
 
     deepgram_key: str = ""
     openai_key: str = ""
+    openrouter_key: str = ""
+    provider: str = "openai"
     deepgram_model: str = "nova-3"
-    openai_model: str = "gpt-6-luna"
+    openai_model: str = DEFAULT_OPENAI_MODEL
+    openrouter_model: str = DEFAULT_OPENROUTER_MODEL
+    user_language: str = "multi"
     transcript_dir: str = ""
+    recording_dir: str = ""
+    data_dir: str = ""
+    mic_device: str = ""
+    idle_stop_seconds: float = DEFAULT_IDLE_STOP_SECONDS
+    revision: int = field(default=0, compare=False)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
         if env is None:
             env = load_env()
+        provider = env.get("TRANSLATION_PROVIDER", "openai").strip().lower()
+        if provider not in PROVIDER_MODELS:
+            provider = "openai"
+        try:
+            idle_stop = float(env.get("IDLE_STOP_SECONDS", DEFAULT_IDLE_STOP_SECONDS))
+        except ValueError:
+            idle_stop = DEFAULT_IDLE_STOP_SECONDS
         return cls(
             deepgram_key=env.get("DEEPGRAM_API_KEY", ""),
             openai_key=env.get("OPENAI_API_KEY", ""),
+            openrouter_key=env.get("OPENROUTER_API_KEY", ""),
+            provider=provider,
             deepgram_model=env.get("DEEPGRAM_MODEL", "nova-3"),
-            openai_model=env.get("OPENAI_MODEL", "gpt-6-luna"),
+            openai_model=env.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
+            openrouter_model=env.get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
+            user_language=env.get("USER_STT_LANGUAGE", "multi"),
             transcript_dir=env.get("TRANSCRIPT_DIR", ""),
+            recording_dir=env.get("RECORDING_DIR", ""),
+            data_dir=env.get("DATA_DIR", ""),
+            mic_device=env.get("MIC_DEVICE", ""),
+            idle_stop_seconds=max(idle_stop, 10.0),
         )
+
+    @property
+    def provider_label(self) -> str:
+        return PROVIDER_LABELS.get(self.provider, self.provider)
+
+    @property
+    def active_model(self) -> str:
+        if self.provider == "openrouter":
+            return self.openrouter_model
+        return self.openai_model
+
+    @property
+    def active_api_key(self) -> str:
+        if self.provider == "openrouter":
+            return self.openrouter_key
+        return self.openai_key
+
+    def touch(self) -> None:
+        """Mark settings as changed so workers pick up new values."""
+        self.revision += 1
 
     def describe_missing(self) -> list[str]:
         """Return a list of human-readable problems with the configuration."""
         problems: list[str] = []
         if not self.deepgram_key:
             problems.append("DEEPGRAM_API_KEY не найден в .env")
-        if not self.openai_key:
+        if self.provider == "openrouter":
+            if not self.openrouter_key:
+                problems.append("OPENROUTER_API_KEY не найден в .env")
+            if not self.openrouter_model.strip():
+                problems.append("OPENROUTER_MODEL не задан")
+        elif not self.openai_key:
             problems.append("OPENAI_API_KEY не найден в .env")
         return problems
+
+    def provider_summary(self) -> str:
+        return f"{self.provider_label} ({self.active_model})"
+
+
+@dataclass
+class CallInfo:
+    """Direction and contact name of an active Phone Link call."""
+
+    direction: str | None = None  # "incoming" | "outgoing" | None
+    contact: str | None = None
+
+
+_FILENAME_BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f\u200b-\u200f\u202a-\u202e\ufeff]+')
+_FILENAME_SPACES = re.compile(r"\s+")
+
+
+def sanitize_filename_part(text: str, max_len: int = 60) -> str:
+    """Make arbitrary contact text safe as a Windows file name part."""
+    cleaned = _FILENAME_BAD.sub("", text)
+    cleaned = _FILENAME_SPACES.sub("_", cleaned).strip(" ._")
+    return cleaned[:max_len].strip(" ._")
+
+
+def build_call_stem(started_at: datetime, info: CallInfo | None = None) -> str:
+    """Build the shared base name for a call transcript and recording."""
+    parts = [f"call_{started_at:%Y-%m-%d_%H%M%S}"]
+    if info is not None:
+        if info.direction:
+            label = DIRECTION_LABELS.get(info.direction, info.direction)
+            safe_label = sanitize_filename_part(label, 20)
+            if safe_label:
+                parts.append(safe_label)
+        if info.contact:
+            safe_contact = sanitize_filename_part(info.contact)
+            if safe_contact:
+                parts.append(safe_contact)
+    return "_".join(parts)
+
+
+def resolve_directory(cli_value: Path | None, env_value: str, default: Path) -> Path:
+    """Resolve a data directory: CLI > .env > project default."""
+    if cli_value is not None:
+        directory = Path(cli_value)
+    elif env_value:
+        directory = Path(env_value)
+    else:
+        directory = default
+    directory = directory.expanduser()
+    if not directory.is_absolute():
+        directory = PROJECT_ROOT / directory
+    return directory
+
+
+def resolve_recording_dir(args: argparse.Namespace, settings: Settings) -> Path:
+    """Resolve the call recording directory: CLI > .env > <data>/recordings."""
+    cli_value = getattr(args, "recording_dir", None)
+    if cli_value is not None or settings.recording_dir:
+        return resolve_directory(cli_value, settings.recording_dir, default_data_dir())
+    return resolve_data_dir(settings) / "recordings"
+
+
+def migrate_legacy_data(data_dir: Path) -> None:
+    """Move recordings/transcripts/logs from the project folder to the data folder."""
+    for sub in ("recordings", "transcripts", "logs"):
+        source = PROJECT_ROOT / sub
+        if not source.is_dir():
+            continue
+        try:
+            entries = [p for p in source.iterdir() if p.is_file()]
+        except OSError:
+            log.debug("migrate: cannot list %s", source, exc_info=True)
+            continue
+        if not entries:
+            continue
+        target_dir = data_dir / sub
+        moved = 0
+        for entry in entries:
+            target = target_dir / entry.name
+            if target.exists():
+                continue
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(entry), str(target))
+                moved += 1
+            except OSError:
+                log.debug("migrate: cannot move %s", entry.name, exc_info=True)
+        if moved:
+            log.info(
+                "migrate: moved %d file(s) from %s to %s", moved, source, target_dir
+            )
+        try:
+            if not any(source.iterdir()):
+                source.rmdir()
+        except OSError:
+            log.debug("migrate: cannot remove empty %s", source, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Model lists loaded from provider APIs (Settings dialog).
+# ---------------------------------------------------------------------------
+
+OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+DEEPGRAM_MODELS_URL = "https://api.deepgram.com/v1/models"
+# OpenAI model ids that cannot translate chat text.
+OPENAI_EXCLUDED_MODEL_MARKERS = (
+    "whisper",
+    "tts",
+    "embed",
+    "dall-e",
+    "image",
+    "audio",
+    "realtime",
+    "moderation",
+    "transcribe",
+    "sora",
+    "veo",
+    "video",
+    "computer-use",
+    "voice",
+    "transcriber",
+)
+
+
+def load_model_cache() -> dict[str, list[str]]:
+    """Load the last successfully fetched model lists (may be empty)."""
+    try:
+        if MODEL_CACHE_PATH.exists():
+            data = json.loads(MODEL_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    key: [str(item) for item in value]
+                    for key, value in data.items()
+                    if isinstance(value, list)
+                }
+    except Exception:
+        log.debug("models: cannot read cache", exc_info=True)
+    return {}
+
+
+def save_model_cache(cache: dict[str, list[str]]) -> None:
+    """Persist fetched model lists so the dialog works offline next time."""
+    try:
+        MODEL_CACHE_PATH.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+    except OSError:
+        log.debug("models: cannot write cache", exc_info=True)
+
+
+def fetch_openai_model_list(client: httpx.Client, api_key: str) -> list[str]:
+    """Fetch chat-capable OpenAI model ids from GET /v1/models."""
+    response = client.get(
+        OPENAI_MODELS_URL, headers={"Authorization": f"Bearer {api_key}"}
+    )
+    response.raise_for_status()
+    data = response.json().get("data", [])
+    models = []
+    for item in data:
+        model_id = str(item.get("id", "")).strip()
+        if not model_id:
+            continue
+        lowered = model_id.lower()
+        if any(marker in lowered for marker in OPENAI_EXCLUDED_MODEL_MARKERS):
+            continue
+        models.append(model_id)
+    return sorted(set(models))
+
+
+def fetch_openrouter_model_list(client: httpx.Client) -> list[str]:
+    """Fetch chat/text model ids from OpenRouter GET /api/v1/models."""
+    response = client.get(OPENROUTER_MODELS_URL)
+    response.raise_for_status()
+    models = []
+    for item in response.json().get("data", []):
+        model_id = str(item.get("id", "")).strip()
+        if not model_id:
+            continue
+        architecture = item.get("architecture") or {}
+        output = architecture.get("output_modalities") or []
+        endpoints = item.get("endpoints") or []
+        if "text" not in output:
+            continue
+        if endpoints and "/api/v1/chat/completions" not in endpoints:
+            continue
+        models.append(model_id)
+    return sorted(set(models))
+
+
+def fetch_deepgram_model_list(client: httpx.Client, api_key: str) -> list[str]:
+    """Fetch streaming STT model names from Deepgram GET /v1/models."""
+    response = client.get(
+        DEEPGRAM_MODELS_URL, headers={"Authorization": f"Token {api_key}"}
+    )
+    response.raise_for_status()
+    data = response.json()
+    if isinstance(data, dict):
+        data = data.get("models") or data.get("data") or []
+    models = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if item.get("streaming") is not True:
+            continue
+        name = str(item.get("canonical_name") or item.get("name") or "").strip()
+        if name:
+            models.append(name)
+    return sorted(set(models))
+
+
+def fetch_model_lists(
+    settings: Settings, client: httpx.Client
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Fetch all model lists; return (updates, errors) so partial success works."""
+    updates: dict[str, list[str]] = {}
+    errors: list[str] = []
+    if settings.openai_key:
+        try:
+            updates["openai"] = fetch_openai_model_list(client, settings.openai_key)
+        except Exception as exc:
+            errors.append(f"OpenAI: {exc.__class__.__name__}")
+            log.debug("models: openai list failed", exc_info=True)
+    if settings.deepgram_key:
+        try:
+            updates["deepgram"] = fetch_deepgram_model_list(
+                client, settings.deepgram_key
+            )
+        except Exception as exc:
+            errors.append(f"Deepgram: {exc.__class__.__name__}")
+            log.debug("models: deepgram list failed", exc_info=True)
+    try:
+        updates["openrouter"] = fetch_openrouter_model_list(client)
+    except Exception as exc:
+        errors.append(f"OpenRouter: {exc.__class__.__name__}")
+        log.debug("models: openrouter list failed", exc_info=True)
+    return updates, errors
+
+
+def refresh_model_lists(settings: Settings) -> tuple[dict[str, list[str]], list[str]]:
+    """Fetch model lists with a short-lived client and merge them into the cache."""
+    with httpx.Client(timeout=15.0) as client:
+        updates, errors = fetch_model_lists(settings, client)
+    if updates:
+        cache = load_model_cache()
+        cache.update(updates)
+        save_model_cache(cache)
+    log.info(
+        "models: fetched openai=%d openrouter=%d deepgram=%d errors=%s",
+        len(updates.get("openai", [])),
+        len(updates.get("openrouter", [])),
+        len(updates.get("deepgram", [])),
+        errors,
+    )
+    return updates, errors
 
 
 # ---------------------------------------------------------------------------
@@ -214,7 +680,22 @@ class ConsoleUI:
     def set_last_ru(self, ru: str) -> None:
         print(f"{self._stamp()} RU: {ru}")
 
+    def set_user_interim(self, text: str) -> None:
+        print(f"{self._stamp()} user interim: {text}")
+
+    def add_user_final(self, text: str) -> None:
+        print(f"{self._stamp()} ВЫ: {text}")
+
+    def set_recording(self, active: bool, path: Path | None = None) -> None:
+        if active:
+            print(f"{self._stamp()} REC: запись в {path}")
+        else:
+            print(f"{self._stamp()} REC: запись остановлена")
+
     def set_level(self, db: float) -> None:
+        pass
+
+    def set_mic_level(self, db: float) -> None:
         pass
 
     def run_mainloop(self, stop: threading.Event) -> None:
@@ -250,18 +731,31 @@ class TkUI:
         pause_event: threading.Event,
         transcript_dir: Path | None = None,
         log_dir: Path | None = None,
+        settings: Settings | None = None,
+        env_path: Path | None = None,
+        calls_dir: Path | None = None,
     ) -> None:
         import tkinter as tk  # imported here so --headless works without a display
+        from tkinter import ttk
 
         self._enable_dpi_awareness()
         self.tk = tk
+        self.ttk = ttk
         self.pause_event = pause_event
+        self.settings = settings if settings is not None else Settings()
+        self.env_path = Path(env_path) if env_path is not None else ENV_PATH
+        self.calls_dir = (
+            Path(calls_dir)
+            if calls_dir is not None
+            else resolve_data_dir(self.settings)
+        )
         self.transcript_dir = (
             Path(transcript_dir)
             if transcript_dir is not None
-            else DEFAULT_TRANSCRIPT_DIR
+            else self.calls_dir / "transcripts"
         )
-        self.log_dir = Path(log_dir) if log_dir is not None else PROJECT_ROOT / "logs"
+        self.log_dir = Path(log_dir) if log_dir is not None else self.calls_dir / "logs"
+        self.record_toggle_callback = None
         self.root = tk.Tk()
         self._enable_dark_titlebar()
         self.root.title("Перевод звонка")
@@ -283,9 +777,10 @@ class TkUI:
             fg=self.TEXT,
             font=("Segoe UI", 15, "bold"),
         ).pack(anchor="w")
+        self.subtitle_var = tk.StringVar(value=self._subtitle_text())
         tk.Label(
             title_box,
-            text="Deepgram · OpenAI · EN → RU",
+            textvariable=self.subtitle_var,
             bg=self.BG,
             fg=self.MUTED2,
             font=("Segoe UI", 9),
@@ -301,7 +796,7 @@ class TkUI:
             activebackground="#1d2436",
             activeforeground=self.TEXT,
             bd=0,
-            padx=14,
+            padx=12,
             pady=5,
             cursor="hand2",
             font=("Segoe UI", 10),
@@ -317,12 +812,44 @@ class TkUI:
             activebackground="#1d2436",
             activeforeground=self.TEXT,
             bd=0,
-            padx=14,
+            padx=12,
             pady=5,
             cursor="hand2",
             font=("Segoe UI", 10, "bold"),
         )
         self.pause_btn.pack(side="right", padx=(0, 8))
+        self.record_btn = tk.Button(
+            header,
+            text="⏺ Запись",
+            command=self._on_record,
+            relief="flat",
+            bg=self.CARD,
+            fg=self.TEXT,
+            activebackground="#1d2436",
+            activeforeground=self.TEXT,
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 10),
+        )
+        self.record_btn.pack(side="right", padx=(0, 8))
+        self.settings_btn = tk.Button(
+            header,
+            text="⚙",
+            command=self._on_settings,
+            relief="flat",
+            bg=self.CARD,
+            fg=self.MUTED,
+            activebackground="#1d2436",
+            activeforeground=self.TEXT,
+            bd=0,
+            padx=10,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 11),
+        )
+        self.settings_btn.pack(side="right", padx=(0, 8))
 
         # --- status bar: dot + message + level meter ---------------------------
         status_bar = tk.Frame(self.root, bg=self.CARD)
@@ -345,48 +872,113 @@ class TkUI:
             status_bar, width=90, height=8, bg=self.BG, highlightthickness=0
         )
         self.level_bar.pack(side="right", padx=(8, 0))
+        tk.Label(
+            status_bar,
+            text="мик",
+            bg=self.CARD,
+            fg=self.MUTED2,
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+        self.mic_level_bar = tk.Canvas(
+            status_bar, width=60, height=8, bg=self.BG, highlightthickness=0
+        )
+        self.mic_level_bar.pack(side="right", padx=(8, 2))
 
-        # --- transcript area ----------------------------------------------------
+        # --- chat area (caller left, user right, scrollable) ---------------------
+        chat_frame = tk.Frame(self.root, bg=self.BG)
+        chat_frame.pack(fill="both", expand=True, padx=16, pady=(10, 4))
         self.text = tk.Text(
-            self.root,
+            chat_frame,
             wrap="word",
             bg=self.BG,
             fg=self.TEXT,
             insertbackground=self.TEXT,
             relief="flat",
-            padx=16,
-            pady=10,
+            padx=8,
+            pady=8,
             font=("Segoe UI", 13),
             highlightthickness=0,
         )
-        self.text.pack(fill="both", expand=True, padx=16, pady=(10, 4))
-        self.text.tag_configure("en", foreground=self.MUTED, font=("Segoe UI", 11))
+        self.scrollbar = tk.Scrollbar(
+            chat_frame,
+            orient="vertical",
+            command=self.text.yview,
+            bg=self.CARD,
+            troughcolor=self.BG,
+            activebackground=self.MUTED,
+            bd=0,
+            highlightthickness=0,
+            relief="flat",
+            width=10,
+        )
+        self.text.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y", padx=(4, 0))
+        self.text.pack(side="left", fill="both", expand=True)
         self.text.tag_configure(
-            "ru", foreground=self.TEXT, font=("Segoe UI", 20, "bold")
+            "en",
+            foreground=self.MUTED,
+            font=("Segoe UI", 11),
+            lmargin1=8,
+            lmargin2=8,
         )
         self.text.tag_configure(
-            "pending", foreground=self.PEND, font=("Segoe UI", 20, "bold")
+            "ru",
+            foreground=self.TEXT,
+            font=("Segoe UI", 18, "bold"),
+            lmargin1=8,
+            lmargin2=8,
+            spacing3=6,
+        )
+        self.text.tag_configure(
+            "pending",
+            foreground=self.PEND,
+            font=("Segoe UI", 18, "bold"),
+            lmargin1=8,
+            lmargin2=8,
+        )
+        self.text.tag_configure(
+            "user",
+            foreground="#e8f1ff",
+            background="#1b2a44",
+            justify="right",
+            rmargin=12,
+            lmargin1=80,
+            lmargin2=80,
+            spacing1=8,
+            spacing3=8,
+            font=("Segoe UI", 14, "bold"),
         )
         self.text.tag_configure("gap", font=("Segoe UI", 5))
         self.text.configure(state="disabled")
 
+        interim_row = tk.Frame(self.root, bg=self.BG)
+        interim_row.pack(fill="x", padx=20, pady=(0, 4))
         self.interim_var = tk.StringVar(value="")
+        self.user_interim_var = tk.StringVar(value="")
         tk.Label(
-            self.root,
+            interim_row,
             textvariable=self.interim_var,
             anchor="w",
             bg=self.BG,
             fg=self.MUTED2,
             font=("Segoe UI", 12, "italic"),
-        ).pack(fill="x", padx=20, pady=(0, 4))
+        ).pack(side="left", fill="x", expand=True)
+        tk.Label(
+            interim_row,
+            textvariable=self.user_interim_var,
+            anchor="e",
+            bg=self.BG,
+            fg=self.ACCENT,
+            font=("Segoe UI", 11, "italic"),
+        ).pack(side="right")
 
-        # --- footer: open transcript / log folders -----------------------------
+        # --- footer: open call data / log folders ------------------------------
         footer = tk.Frame(self.root, bg=self.BG)
         footer.pack(fill="x", padx=16, pady=(0, 12))
-        self.transcripts_btn = tk.Button(
+        self.calls_btn = tk.Button(
             footer,
-            text="📂 Транскрипции",
-            command=self._on_open_transcripts,
+            text="📂 Папка звонков",
+            command=self._on_open_calls,
             relief="flat",
             bg=self.CARD,
             fg=self.MUTED,
@@ -398,7 +990,7 @@ class TkUI:
             cursor="hand2",
             font=("Segoe UI", 10),
         )
-        self.transcripts_btn.pack(side="left")
+        self.calls_btn.pack(side="left")
         self.logs_btn = tk.Button(
             footer,
             text="📄 Логи",
@@ -418,10 +1010,12 @@ class TkUI:
 
         self._events: queue.Queue = queue.Queue()
         self._blocks: deque[dict] = deque(
-            maxlen=40
-        )  # each: {"en": str, "ru": str | None}
+            maxlen=80
+        )  # caller {"role", "en", "ru"}; user {"role", "text"}
         self._status: tuple[str, str] = ("info", "Запуск...")
         self._level_db = -180.0
+        self._mic_level_db = -180.0
+        self._recording_active = False
         self.root.after(100, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._closed = False
@@ -510,10 +1104,31 @@ class TkUI:
     def set_last_ru(self, ru: str) -> None:
         self._events.put(("ru", ru))
 
+    def set_user_interim(self, text: str) -> None:
+        self._events.put(("user_interim", text))
+
+    def add_user_final(self, text: str) -> None:
+        self._events.put(("user_final", text))
+
+    def set_recording(self, active: bool, path: Path | None = None) -> None:
+        self._events.put(("recording", active, path))
+
     def set_level(self, db: float) -> None:
         self._events.put(("level", db))
 
+    def set_mic_level(self, db: float) -> None:
+        self._events.put(("mic_level", db))
+
     # -- tk main thread ------------------------------------------------------
+
+    def _subtitle_text(self) -> str:
+        return f"Deepgram · {self.settings.provider_label} · EN → RU"
+
+    def _apply_recording_state(self) -> None:
+        if self._recording_active:
+            self.record_btn.configure(text="⏹ Стоп запись", fg="#fecaca")
+        else:
+            self.record_btn.configure(text="⏺ Запись", fg=self.TEXT)
 
     def _poll(self) -> None:
         try:
@@ -524,15 +1139,29 @@ class TkUI:
                     self._status = (event[1], event[2])
                 elif kind == "level":
                     self._level_db = event[1]
+                elif kind == "mic_level":
+                    self._mic_level_db = event[1]
                 elif kind == "interim":
                     self.interim_var.set(event[1])
+                elif kind == "user_interim":
+                    self.user_interim_var.set(event[1])
                 elif kind == "final":
-                    self._blocks.append({"en": event[1], "ru": None})
+                    self.interim_var.set("")
+                    self._blocks.append({"role": "caller", "en": event[1], "ru": None})
+                    self._render()
+                elif kind == "user_final":
+                    self.user_interim_var.set("")
+                    self._blocks.append({"role": "user", "text": event[1]})
                     self._render()
                 elif kind == "ru":
-                    if self._blocks:
-                        self._blocks[-1]["ru"] = event[1]
+                    for block in self._blocks:
+                        if block["role"] == "caller" and block["ru"] is None:
+                            block["ru"] = event[1]
+                            break
                     self._render()
+                elif kind == "recording":
+                    self._recording_active = bool(event[1])
+                    self._apply_recording_state()
         except queue.Empty:
             pass
         self.status_var.set(self._status[1])
@@ -553,6 +1182,13 @@ class TkUI:
             self.level_bar.create_rectangle(
                 0, 0, int(width * frac), 8, fill=color, outline="", tags="fill"
             )
+        self.mic_level_bar.delete("fill")
+        width = 60
+        if self._mic_level_db > -90:
+            frac = min(1.0, max(0.0, (self._mic_level_db + 90) / 90))
+            self.mic_level_bar.create_rectangle(
+                0, 0, int(width * frac), 8, fill=self.ACCENT, outline="", tags="fill"
+            )
 
     def _render(self) -> None:
         self.text.configure(state="normal")
@@ -560,13 +1196,269 @@ class TkUI:
         for index, block in enumerate(self._blocks):
             if index:
                 self.text.insert("end", "\n", "gap")
-            self.text.insert("end", f"EN: {block['en']}\n", "en")
-            if block["ru"] is None:
-                self.text.insert("end", "… перевод\n", "pending")
+            if block["role"] == "user":
+                self.text.insert("end", f"{block['text']}\n", "user")
             else:
-                self.text.insert("end", f"{block['ru']}\n", "ru")
+                self.text.insert("end", f"EN: {block['en']}\n", "en")
+                if block["ru"] is None:
+                    self.text.insert("end", "… перевод\n", "pending")
+                else:
+                    self.text.insert("end", f"{block['ru']}\n", "ru")
         self.text.see("end")
         self.text.configure(state="disabled")
+
+    def _on_record(self) -> None:
+        callback = self.record_toggle_callback
+        if callable(callback):
+            log.info("ui: record button clicked")
+            callback()
+        else:
+            self.set_status("info", "Запись: подождите, конвейер запускается…")
+
+    def _on_settings(self) -> None:
+        log.info("ui: settings opened")
+        tk = self.tk
+        ttk = self.ttk
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Настройки")
+        dialog.configure(bg=self.BG)
+        dialog.geometry("560x620")
+        dialog.resizable(False, False)
+        dialog.attributes("-topmost", True)
+        dialog.transient(self.root)
+
+        def label(text: str, muted: bool = False):
+            return tk.Label(
+                dialog,
+                text=text,
+                bg=self.BG,
+                fg=self.MUTED if muted else self.TEXT,
+                font=("Segoe UI", 10 if muted else 11),
+                anchor="w",
+                justify="left",
+            )
+
+        label("Провайдер перевода", muted=True).pack(fill="x", padx=20, pady=(16, 4))
+        provider_var = tk.StringVar(value=self.settings.provider)
+        row = tk.Frame(dialog, bg=self.BG)
+        row.pack(fill="x", padx=20)
+        for code in ("openai", "openrouter"):
+            tk.Radiobutton(
+                row,
+                text=PROVIDER_LABELS[code],
+                variable=provider_var,
+                value=code,
+                bg=self.BG,
+                fg=self.TEXT,
+                selectcolor=self.CARD,
+                activebackground=self.BG,
+                activeforeground=self.TEXT,
+                font=("Segoe UI", 10),
+            ).pack(side="left", padx=(0, 16))
+
+        cache = load_model_cache()
+        openai_models = cache.get("openai") or list(PROVIDER_MODELS["openai"])
+        openrouter_models = cache.get("openrouter") or list(
+            PROVIDER_MODELS["openrouter"]
+        )
+        deepgram_models = cache.get("deepgram") or [
+            self.settings.deepgram_model or "nova-3"
+        ]
+
+        label("Модель Deepgram (распознавание)", muted=True).pack(
+            fill="x", padx=20, pady=(12, 2)
+        )
+        deepgram_var = tk.StringVar(value=self.settings.deepgram_model)
+        deepgram_combo = ttk.Combobox(
+            dialog, textvariable=deepgram_var, values=deepgram_models
+        )
+        deepgram_combo.pack(fill="x", padx=20)
+
+        label("Модель OpenAI", muted=True).pack(fill="x", padx=20, pady=(12, 2))
+        openai_var = tk.StringVar(value=self.settings.openai_model)
+        openai_combo = ttk.Combobox(
+            dialog, textvariable=openai_var, values=openai_models
+        )
+        openai_combo.pack(fill="x", padx=20)
+
+        label("Модель OpenRouter", muted=True).pack(fill="x", padx=20, pady=(12, 2))
+        openrouter_var = tk.StringVar(value=self.settings.openrouter_model)
+        openrouter_combo = ttk.Combobox(
+            dialog, textvariable=openrouter_var, values=openrouter_models
+        )
+        openrouter_combo.pack(fill="x", padx=20)
+
+        label("Ключ OpenRouter API", muted=True).pack(fill="x", padx=20, pady=(12, 2))
+        key_var = tk.StringVar(value=self.settings.openrouter_key)
+        tk.Entry(
+            dialog,
+            textvariable=key_var,
+            show="•",
+            bg=self.CARD,
+            fg=self.TEXT,
+            insertbackground=self.TEXT,
+            relief="flat",
+            font=("Consolas", 10),
+        ).pack(fill="x", padx=20, ipady=4)
+
+        mic_default_label = "<системный по умолчанию>"
+        label("Микрофон (ваш голос в записи)", muted=True).pack(
+            fill="x", padx=20, pady=(12, 2)
+        )
+        mic_names = list_winmm_microphones()
+        mic_var = tk.StringVar(
+            value=self.settings.mic_device.strip() or mic_default_label
+        )
+        ttk.Combobox(
+            dialog, textvariable=mic_var, values=[mic_default_label] + mic_names
+        ).pack(fill="x", padx=20)
+        label(
+            "Ключи и настройки сохраняются только в локальном .env (не в git).",
+            muted=True,
+        ).pack(fill="x", padx=20, pady=(6, 4))
+
+        models_status = tk.StringVar(
+            value=(
+                "Списки моделей: из кэша прошлого обновления"
+                if cache
+                else "Списки моделей: встроенные (нажмите «Обновить»)"
+            )
+        )
+        tk.Label(
+            dialog,
+            textvariable=models_status,
+            bg=self.BG,
+            fg=self.MUTED2,
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(fill="x", padx=20, pady=(2, 4))
+
+        refresh_result: queue.Queue = queue.Queue()
+
+        def refresh_worker() -> None:
+            try:
+                updates, errors = refresh_model_lists(self.settings)
+            except Exception as exc:  # reported to the UI via the queue
+                log.exception("settings: model refresh failed")
+                refresh_result.put(({}, [exc.__class__.__name__]))
+                return
+            refresh_result.put((updates, errors))
+
+        def poll_refresh() -> None:
+            try:
+                updates, errors = refresh_result.get_nowait()
+            except queue.Empty:
+                try:
+                    dialog.after(150, poll_refresh)
+                except tk.TclError:
+                    pass  # dialog closed while fetching
+                return
+            refresh_btn.configure(state="normal")
+            if not updates and errors:
+                models_status.set(
+                    "Не удалось загрузить списки моделей: " + ", ".join(errors)
+                )
+                return
+            if "deepgram" in updates:
+                deepgram_combo["values"] = updates["deepgram"]
+            if "openai" in updates:
+                openai_combo["values"] = updates["openai"]
+            if "openrouter" in updates:
+                openrouter_combo["values"] = updates["openrouter"]
+            parts = []
+            if "deepgram" in updates:
+                parts.append(f"Deepgram {len(updates['deepgram'])}")
+            if "openai" in updates:
+                parts.append(f"OpenAI {len(updates['openai'])}")
+            if "openrouter" in updates:
+                parts.append(f"OpenRouter {len(updates['openrouter'])}")
+            text = "Списки моделей загружены: " + ", ".join(parts)
+            if errors:
+                text += " (не удалось: " + ", ".join(errors) + ")"
+            models_status.set(text)
+
+        def start_refresh() -> None:
+            models_status.set("Загружаю списки моделей…")
+            refresh_btn.configure(state="disabled")
+            threading.Thread(target=refresh_worker, daemon=True).start()
+            dialog.after(150, poll_refresh)
+
+        refresh_btn = tk.Button(
+            dialog,
+            text="↻ Обновить модели",
+            command=start_refresh,
+            relief="flat",
+            bg=self.CARD,
+            fg=self.MUTED,
+            activebackground="#1d2436",
+            activeforeground=self.TEXT,
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 10),
+        )
+        refresh_btn.pack(fill="x", padx=20, pady=(2, 6))
+        if not cache:
+            dialog.after(300, start_refresh)
+
+        buttons = tk.Frame(dialog, bg=self.BG)
+        buttons.pack(fill="x", padx=20, pady=(6, 16), side="bottom")
+
+        def save() -> None:
+            mic_value = "" if mic_var.get() == mic_default_label else mic_var.get()
+            try:
+                apply_settings_changes(
+                    self.env_path,
+                    self.settings,
+                    provider_var.get(),
+                    openai_var.get(),
+                    openrouter_var.get(),
+                    key_var.get().strip(),
+                    deepgram_model=deepgram_var.get(),
+                    mic_device=mic_value,
+                )
+            except OSError as exc:
+                log.exception("settings: cannot write .env")
+                self.set_status("error", f"Настройки: не удалось сохранить ({exc})")
+                return
+            self.subtitle_var.set(self._subtitle_text())
+            self.set_status(
+                "ok", f"Настройки сохранены: {self.settings.provider_summary()}"
+            )
+            dialog.destroy()
+
+        tk.Button(
+            buttons,
+            text="Сохранить",
+            command=save,
+            relief="flat",
+            bg=self.ACCENT,
+            fg="#ffffff",
+            activebackground="#3f7ae0",
+            activeforeground="#ffffff",
+            bd=0,
+            padx=16,
+            pady=6,
+            cursor="hand2",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="right")
+        tk.Button(
+            buttons,
+            text="Отмена",
+            command=dialog.destroy,
+            relief="flat",
+            bg=self.CARD,
+            fg=self.MUTED,
+            activebackground="#1d2436",
+            activeforeground=self.TEXT,
+            bd=0,
+            padx=16,
+            pady=6,
+            cursor="hand2",
+            font=("Segoe UI", 10),
+        ).pack(side="right", padx=(0, 8))
+        dialog.focus_set()
 
     def _on_pause(self) -> None:
         if self.pause_event.is_set():
@@ -587,8 +1479,8 @@ class TkUI:
         self.interim_var.set("")
         self._render()
 
-    def _on_open_transcripts(self) -> None:
-        open_folder(self.transcript_dir, self)
+    def _on_open_calls(self) -> None:
+        open_folder(self.calls_dir, self)
 
     def _on_open_logs(self) -> None:
         open_folder(self.log_dir, self)
@@ -614,49 +1506,55 @@ class TkUI:
 # ---------------------------------------------------------------------------
 
 
-def openai_explain(status: int, body: dict, model: str) -> tuple[str, bool]:
-    """Map an OpenAI HTTP error to (Russian message, is_retryable).
+def openai_explain(
+    status: int, body: dict, model: str, provider: str = "openai"
+) -> tuple[str, bool]:
+    """Map an OpenAI/OpenRouter HTTP error to (Russian message, is_retryable).
 
     Covers the scenarios the user asked to be notified about: exhausted
     quota/budget, retired model, invalid key, permission problems, rate
     limits and server-side failures.
     """
+    label = PROVIDER_LABELS.get(provider, provider)
+    env_var = "OPENROUTER_MODEL" if provider == "openrouter" else "OPENAI_MODEL"
     error = body.get("error", {}) if isinstance(body, dict) else {}
+    if not isinstance(error, dict):
+        error = {"message": str(error)}
     code = str(error.get("code", "") or "")
     etype = str(error.get("type", "") or "")
     raw = str(error.get("message", "") or body)[:160].replace("\n", " ")
 
     if status == 401:
         return (
-            "OpenAI: ключ неверен или отозван (401). Создайте новый ключ в .env",
+            f"{label}: ключ неверен или отозван (401). Проверьте ключ в .env",
             False,
         )
     if status == 403:
         return (
             (
-                f"OpenAI: доступ запрещён (403). У ключа нет прав на Responses API или на модель {model}, "
+                f"{label}: доступ запрещён (403). У ключа нет прав на модель {model}, "
                 f"либо проблема биллинга. ({raw})"
             ),
             False,
         )
     if status == 404:
         return (
-            f"OpenAI: модель {model} не найдена или снята с поддержки — обновите OPENAI_MODEL в .env. ({raw})",
+            f"{label}: модель {model} не найдена или снята с поддержки — обновите {env_var} в .env. ({raw})",
             False,
         )
     if status == 429:
         if "insufficient_quota" in code or "insufficient" in raw.lower():
             return (
                 (
-                    "OpenAI: исчерпана квота или достигнут месячный лимит бюджета — "
-                    "пополните баланс или поднимите лимит на platform.openai.com"
+                    f"{label}: исчерпана квота или достигнут месячный лимит бюджета — "
+                    "пополните баланс или поднимите лимит в личном кабинете провайдера"
                 ),
                 False,
             )
-        return "OpenAI: слишком частые запросы (rate limit) — повторяю с паузой", True
+        return f"{label}: слишком частые запросы (rate limit) — повторяю с паузой", True
     if status >= 500:
-        return f"OpenAI: сбой на стороне сервера ({status}) — повторяю", True
-    return f"OpenAI: ошибка запроса (HTTP {status}). ({etype}/{code}: {raw})", False
+        return f"{label}: сбой на стороне сервера ({status}) — повторяю", True
+    return f"{label}: ошибка запроса (HTTP {status}). ({etype}/{code}: {raw})", False
 
 
 def extract_output_text(data: dict) -> str:
@@ -668,6 +1566,24 @@ def extract_output_text(data: dict) -> str:
                 if piece.get("type") == "output_text":
                     parts.append(str(piece.get("text", "")))
     return "".join(parts).strip()
+
+
+def extract_chat_text(data: dict) -> str:
+    """Extract assistant text from an OpenRouter/OpenAI chat-completions body."""
+    choices = data.get("choices", []) or []
+    if not choices:
+        return ""
+    message = choices[0].get("message", {}) or {}
+    content = message.get("content", "")
+    if isinstance(content, list):
+        parts = []
+        for piece in content:
+            if isinstance(piece, dict):
+                parts.append(str(piece.get("text", "")))
+            else:
+                parts.append(str(piece))
+        content = "".join(parts)
+    return str(content or "").strip()
 
 
 def build_translation_prompt(history: list[tuple[str, str]], text: str) -> str:
@@ -684,7 +1600,7 @@ def build_translation_prompt(history: list[tuple[str, str]], text: str) -> str:
 
 
 class Translator:
-    """Serial EN->RU translation via the Responses API with error notifications."""
+    """Serial EN->RU translation via OpenAI or OpenRouter with error notifications."""
 
     MAX_ATTEMPTS = 3
 
@@ -697,10 +1613,17 @@ class Translator:
         self.history: deque[tuple[str, str]] = deque(maxlen=3)
         self.fatal_error: str | None = None
         self._reasoning_supported: bool | None = None  # None = not probed yet
+        self._revision = settings.revision
 
-    async def _post_responses(
-        self, prompt: str, max_output_tokens: int
-    ) -> httpx.Response:
+    def _sync_settings(self) -> None:
+        """Reset provider-specific state when the user changes settings in the UI."""
+        if self._revision == self.settings.revision:
+            return
+        self._revision = self.settings.revision
+        self.fatal_error = None
+        self._reasoning_supported = None
+
+    async def _post_openai(self, prompt: str, max_output_tokens: int) -> httpx.Response:
         """POST /v1/responses; auto-retries once without the reasoning parameter
         if the model rejects it (older/newer models may not support it)."""
         body: dict = {
@@ -734,39 +1657,81 @@ class Translator:
             self._reasoning_supported = True
         return response
 
+    async def _post_openrouter(
+        self, prompt: str, max_output_tokens: int
+    ) -> httpx.Response:
+        """POST OpenRouter chat-completions for the configured model."""
+        body: dict = {
+            "model": self.settings.openrouter_model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": max_output_tokens,
+            "temperature": 0.2,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.settings.openrouter_key}",
+            "HTTP-Referer": "https://github.com/AlexTymosh/call-translator",
+            "X-Title": "call-translator",
+        }
+        return await self.client.post(OPENROUTER_CHAT_URL, json=body, headers=headers)
+
+    async def _post_translation(
+        self, prompt: str, max_output_tokens: int
+    ) -> httpx.Response:
+        if self.settings.provider == "openrouter":
+            return await self._post_openrouter(prompt, max_output_tokens)
+        return await self._post_openai(prompt, max_output_tokens)
+
+    @staticmethod
+    def _extract(provider: str, data: dict) -> str:
+        if provider == "openrouter":
+            return extract_chat_text(data)
+        return extract_output_text(data)
+
     async def translate(self, text: str) -> str | None:
         """Translate one final segment; returns None on failure."""
+        self._sync_settings()
         if self.fatal_error is not None:
             return None  # disabled after a fatal error; the user already saw it
 
+        provider = self.settings.provider
+        label = self.settings.provider_label
+        model = self.settings.active_model
         prompt = build_translation_prompt(list(self.history), text)
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
             try:
-                response = await self._post_responses(prompt, max_output_tokens=1024)
+                response = await self._post_translation(prompt, max_output_tokens=1024)
             except httpx.HTTPError as exc:
                 if attempt < self.MAX_ATTEMPTS:
                     self.ui.set_status(
                         "warn",
-                        f"OpenAI: нет связи ({exc.__class__.__name__}) — повтор {attempt} из {self.MAX_ATTEMPTS}",
+                        f"{label}: нет связи ({exc.__class__.__name__}) — повтор {attempt} из {self.MAX_ATTEMPTS}",
                     )
                     await asyncio.sleep(1.5 * attempt)
                     continue
                 self.ui.set_status(
                     "error",
-                    f"OpenAI: сеть недоступна — перевод недоступен ({exc.__class__.__name__})",
+                    f"{label}: сеть недоступна — перевод недоступен ({exc.__class__.__name__})",
                 )
                 return None
 
             if response.status_code == 200:
-                data = response.json()
-                ru = extract_output_text(data)
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = {}
+                ru = self._extract(provider, data)
                 if not ru:
                     self.ui.set_status(
-                        "warn", "OpenAI: пустой ответ модели — сегмент пропущен"
+                        "warn", f"{label}: пустой ответ модели — сегмент пропущен"
                     )
                     return None
                 self.history.append((text, ru))
-                log.info("translated: %r -> %r", text[:80], ru[:80])
+                log.info(
+                    "translated (%s/%s): %r -> %r", provider, model, text[:80], ru[:80]
+                )
                 return ru
 
             try:
@@ -774,7 +1739,7 @@ class Translator:
             except ValueError:
                 body = {}
             message, retryable = openai_explain(
-                response.status_code, body, self.settings.openai_model
+                response.status_code, body, model, provider
             )
             if retryable and attempt < self.MAX_ATTEMPTS:
                 self.ui.set_status("warn", f"{message} ({attempt}/{self.MAX_ATTEMPTS})")
@@ -787,7 +1752,9 @@ class Translator:
                 )
             else:
                 self.ui.set_status("error", f"{message} — сегмент пропущен")
-            log.error("openai failure %s: %s", response.status_code, str(body)[:300])
+            log.error(
+                "%s failure %s: %s", provider, response.status_code, str(body)[:300]
+            )
             return None
         return None
 
@@ -812,8 +1779,21 @@ class TranscriptWriter:
         self.ui = ui
         self.path: Path | None = None
         self.started_at: datetime | None = None
+        self.call_info: CallInfo | None = None
         self.failed = False
         self._prepared = False
+
+    def start_new_call(self, info: CallInfo | None = None) -> None:
+        """Reset for a new call so the next segment creates a fresh file."""
+        if self.path is not None:
+            log.info("transcript: previous call file closed: %s", self.path)
+        self.path = None
+        self.started_at = None
+        self.call_info = info
+
+    @property
+    def path_stem(self) -> str | None:
+        return self.path.stem if self.path is not None else None
 
     def prepare(self) -> None:
         """Create the transcript directory ahead of the first call segment."""
@@ -840,12 +1820,23 @@ class TranscriptWriter:
             return
         self.started_at = started_at or datetime.now()
         try:
-            self.path = self.directory / f"call_{self.started_at:%Y-%m-%d_%H%M%S}.md"
+            stem = build_call_stem(self.started_at, self.call_info)
+            self.path = self.directory / f"{stem}.md"
+            info_lines = ""
+            if self.call_info is not None:
+                if self.call_info.direction:
+                    direction = DIRECTION_HEADER_LABELS.get(
+                        self.call_info.direction, self.call_info.direction
+                    )
+                    info_lines += f"- Направление: {direction}\n"
+                if self.call_info.contact:
+                    info_lines += f"- Контакт: {self.call_info.contact}\n"
             header = (
                 f"# Транскрипция звонка\n\n"
                 f"- Начало разговора: {self.started_at:%d.%m.%Y %H:%M:%S}\n"
+                f"{info_lines}"
                 f"- Распознавание: Deepgram {self.settings.deepgram_model}\n"
-                f"- Перевод: OpenAI {self.settings.openai_model}\n\n"
+                f"- Перевод: {self.settings.provider_summary()}\n\n"
             )
             self.path.write_text(header, encoding="utf-8")
             log.info("transcript: file created: %s", self.path)
@@ -859,7 +1850,7 @@ class TranscriptWriter:
             )
 
     def write_pair(self, en: str, ru: str) -> None:
-        """Append one recognized segment with its translation."""
+        """Append one recognized caller segment with its translation."""
         self.ensure_started()
         if self.failed or self.path is None:
             return
@@ -869,6 +1860,22 @@ class TranscriptWriter:
             log.info(
                 "transcript: saved segment (%d chars RU, %d chars EN)", len(ru), len(en)
             )
+        except OSError as exc:
+            self.failed = True
+            log.error("transcript: write failed: %r", exc)
+            self.ui.set_status(
+                "warn", f"Транскрипция: запись прервана ({exc.__class__.__name__})"
+            )
+
+    def write_user(self, text: str) -> None:
+        """Append one recognized user (microphone) segment."""
+        self.ensure_started()
+        if self.failed or self.path is None:
+            return
+        try:
+            with self.path.open("a", encoding="utf-8") as file:
+                file.write(f"- **{datetime.now():%H:%M:%S}** Вы: {text}\n")
+            log.info("transcript: saved user segment (%d chars)", len(text))
         except OSError as exc:
             self.failed = True
             log.error("transcript: write failed: %r", exc)
@@ -887,17 +1894,36 @@ class DeepgramStream:
 
     MAX_RECONNECTS = 5
 
-    def __init__(self, settings: Settings, ui: ConsoleUI | TkUI, on_final) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        ui: ConsoleUI | TkUI,
+        on_final,
+        *,
+        language: str = "en",
+        side: str = "caller",
+        on_interim=None,
+    ) -> None:
         self.settings = settings
         self.ui = ui
         self.on_final = on_final  # callable(str) for each final non-empty transcript
+        self.language = language
+        self.side = side  # "caller" (loopback) or "user" (microphone)
+        self.on_interim = on_interim
+        self._target = "собеседника" if side == "caller" else "ваш микрофон"
+        self._prefix = "Deepgram" if side == "caller" else "Deepgram (микрофон)"
         self._close_sent = False
         self._eof = False  # True after the audio source signalled end of stream
         self._fatal = False  # True after a non-recoverable Deepgram error
+        self._pause_message = (
+            "Пауза: соединение закрыто"
+            if side == "caller"
+            else "Пауза: соединение (микрофон) закрыто"
+        )
 
     def _params(self) -> str:
         return (
-            f"model={self.settings.deepgram_model}&language=en&punctuate=true&smart_format=true"
+            f"model={self.settings.deepgram_model}&language={self.language}&punctuate=true&smart_format=true"
             "&interim_results=true&endpointing=300&encoding=linear16&sample_rate=16000&channels=1"
         )
 
@@ -909,16 +1935,20 @@ class DeepgramStream:
         while not stop.is_set():
             if pause.is_set():
                 # Wait for resume, then reconnect with a fresh connection.
-                self.ui.set_status("warn", "Пауза: соединение закрыто")
+                self.ui.set_status("warn", self._pause_message)
                 while pause.is_set() and not stop.is_set():
                     await asyncio.sleep(0.25)
                 if stop.is_set():
                     return
-                self.ui.set_status("info", "Продолжаю: переподключаюсь к Deepgram…")
+                self.ui.set_status(
+                    "info", f"Продолжаю: переподключаюсь к {self._prefix}…"
+                )
             try:
                 log.info(
-                    "deepgram: connecting (model=%s, attempt=%d)",
+                    "deepgram: connecting (model=%s, language=%s, side=%s, attempt=%d)",
                     self.settings.deepgram_model,
+                    self.language,
+                    self.side,
                     attempt + 1,
                 )
                 async with websockets.connect(
@@ -928,13 +1958,16 @@ class DeepgramStream:
                     },
                     max_size=2**22,
                 ) as ws:
-                    log.info("deepgram: connected")
-                    self.ui.set_status("ok", "Deepgram: подключено, слушаю собеседника")
+                    log.info("deepgram: connected (side=%s)", self.side)
+                    self.ui.set_status(
+                        "ok", f"{self._prefix}: подключено, слушаю {self._target}"
+                    )
                     attempt = 0
                     self._close_sent = False
                     clean = await self._session(ws, audio_q, stop, pause)
                     log.info(
-                        "deepgram: session ended (clean=%s eof=%s fatal=%s stop=%s)",
+                        "deepgram: session ended (side=%s clean=%s eof=%s fatal=%s stop=%s)",
+                        self.side,
                         clean,
                         self._eof,
                         self._fatal,
@@ -944,47 +1977,66 @@ class DeepgramStream:
                         return
                     if not clean and not stop.is_set():
                         self.ui.set_status(
-                            "warn", "Deepgram: соединение потеряно, переподключаюсь…"
+                            "warn",
+                            f"{self._prefix}: соединение потеряно, переподключаюсь…",
                         )
                     # clean && not eof -> session closed due to pause: loop back
             except websockets.InvalidStatus as exc:
                 code = exc.response.status_code if exc.response else 0
-                log.error("deepgram: connection rejected with HTTP %s", code)
+                log.error(
+                    "deepgram: connection rejected with HTTP %s (side=%s)",
+                    code,
+                    self.side,
+                )
                 if code in (401, 403):
                     self.ui.set_status(
                         "error",
-                        f"Deepgram: ключ неверен или нет доступа (HTTP {code}). Остановлено",
+                        f"{self._prefix}: ключ неверен или нет доступа (HTTP {code}). Остановлено",
                     )
                     return
                 if code == 402:
                     self.ui.set_status(
                         "error",
-                        "Deepgram: кредит исчерпан — пополните баланс. Остановлено",
+                        f"{self._prefix}: кредит исчерпан — пополните баланс. Остановлено",
                     )
                     return
                 self.ui.set_status(
-                    "error", f"Deepgram: сервер отклонил подключение (HTTP {code})"
+                    "error",
+                    f"{self._prefix}: сервер отклонил подключение (HTTP {code})",
                 )
             except OSError as exc:
-                log.warning("deepgram: network error: %r", exc)
+                log.warning("deepgram: network error (side=%s): %r", self.side, exc)
                 self.ui.set_status(
                     "error",
-                    f"Deepgram: нет соединения с сетью ({exc.__class__.__name__})",
+                    f"{self._prefix}: нет соединения с сетью ({exc.__class__.__name__})",
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.ui.set_status("error", f"Deepgram: неожиданная ошибка: {exc!r}")
-                log.exception("deepgram unexpected error")
+                self.ui.set_status(
+                    "error", f"{self._prefix}: неожиданная ошибка: {exc!r}"
+                )
+                log.exception("deepgram unexpected error (side=%s)", self.side)
 
             attempt += 1
             if attempt > self.MAX_RECONNECTS:
                 self.ui.set_status(
                     "error",
-                    "Deepgram: не удалось переподключиться после нескольких попыток. Остановлено",
+                    f"{self._prefix}: не удалось переподключиться после нескольких попыток. Остановлено",
                 )
                 return
             await asyncio.sleep(min(2**attempt, 8))
+
+    def _emit_interim(self, transcript: str) -> None:
+        """Send an interim transcript to the side-specific UI sink."""
+        sink = self.on_interim
+        if sink is None:
+            if self.side == "user":
+                sink = getattr(self.ui, "set_user_interim", None)
+            else:
+                sink = self.ui.set_interim
+        if sink is not None:
+            sink(transcript)
 
     async def _session(
         self, ws, audio_q: asyncio.Queue, stop: threading.Event, pause: threading.Event
@@ -1061,18 +2113,24 @@ class DeepgramStream:
                     if not transcript:
                         continue
                     if data.get("is_final"):
-                        log.info("deepgram: final %r", transcript)
+                        log.info("deepgram: final (side=%s) %r", self.side, transcript)
                         self.on_final(transcript)
                     else:
-                        log.debug("deepgram: interim %r", transcript)
-                        self.ui.set_interim(transcript)
+                        log.debug(
+                            "deepgram: interim (side=%s) %r", self.side, transcript
+                        )
+                        self._emit_interim(transcript)
                 elif msg_type == "Error":
                     description = str(
                         data.get("description")
                         or data.get("message")
                         or data.get("code", "")
                     )
-                    log.warning("deepgram: error message: %s", description[:300])
+                    log.warning(
+                        "deepgram: error message (side=%s): %s",
+                        self.side,
+                        description[:300],
+                    )
                     lowered = description.lower()
                     if (
                         "credit" in lowered
@@ -1081,11 +2139,11 @@ class DeepgramStream:
                     ):
                         self.ui.set_status(
                             "error",
-                            "Deepgram: кредит исчерпан — пополните баланс. Остановлено",
+                            f"{self._prefix}: кредит исчерпан — пополните баланс. Остановлено",
                         )
                         self._fatal = True
                         return True  # fatal, no reconnect
-                    self.ui.set_status("warn", f"Deepgram: {description[:160]}")
+                    self.ui.set_status("warn", f"{self._prefix}: {description[:160]}")
                 # Metadata and other message types are ignored
             return True  # stop requested: end the outer loop without reconnecting
         finally:
@@ -1269,6 +2327,1047 @@ class Downampler:
         return pcm.astype("<i2").tobytes()
 
 
+def list_winmm_microphones() -> list[str]:
+    """List waveIn capture device names in winmm order (index 0 = first device)."""
+    names: list[str] = []
+    if sys.platform != "win32":
+        return names
+    try:
+        winmm = ctypes.WinDLL("winmm")
+
+        class WAVEINCAPSW(ctypes.Structure):
+            _fields_ = [
+                ("wMid", ctypes.c_ushort),
+                ("wPid", ctypes.c_ushort),
+                ("vDriverVersion", ctypes.c_uint),
+                ("szPname", ctypes.c_wchar * 32),
+                ("dwFormats", ctypes.c_uint),
+                ("wChannels", ctypes.c_ushort),
+                ("wReserved1", ctypes.c_ushort),
+            ]
+
+        winmm.waveInGetDevCapsW.argtypes = [
+            ctypes.c_uint,
+            ctypes.POINTER(WAVEINCAPSW),
+            ctypes.c_uint,
+        ]
+        winmm.waveInGetDevCapsW.restype = ctypes.c_uint
+        count = int(winmm.waveInGetNumDevs())
+        for index in range(count):
+            caps = WAVEINCAPSW()
+            if (
+                winmm.waveInGetDevCapsW(index, ctypes.byref(caps), ctypes.sizeof(caps))
+                == 0
+            ):
+                names.append(caps.szPname)
+    except Exception:
+        log.debug("mic: cannot enumerate winmm devices", exc_info=True)
+    return names
+
+
+def _winmm_device_id(device_name: str) -> int:
+    """Resolve a device-name substring to a waveIn device id (WAVE_MAPPER if empty)."""
+    if not device_name:
+        return 0xFFFFFFFF  # WAVE_MAPPER = system default input
+    names = list_winmm_microphones()
+    needle = device_name.lower()
+    for index, name in enumerate(names):
+        if needle in name.lower():
+            return index
+    raise RuntimeError(
+        f"Микрофон {device_name!r} не найден (доступны: {', '.join(names) or 'нет'})"
+    )
+
+
+class WinMMMicCapture:
+    """Captures 48 kHz mono float32 chunks from a Windows microphone.
+
+    Uses winmm (waveIn*) because soundcard cannot open the USB microphone on
+    this machine (AssertionError in its WASAPI mix-format probe).
+    """
+
+    CHUNK_FRAMES = FRAMES_PER_CHUNK
+    BUFFER_COUNT = 12
+
+    def __init__(self, device_name: str | None = None) -> None:
+        self.device_name = (device_name or "").strip() or None
+        self._winmm = None
+        self._handle = None
+        self._buffers: list = []
+        self._headers: list = []
+        self._WAVEHDR = None
+        self._open = False
+
+    @staticmethod
+    def _error_text(winmm, code: int) -> str:
+        message = ctypes.create_unicode_buffer(256)
+        try:
+            winmm.waveInGetErrorTextW(code, message, 256)
+            return f"winmm rc={code}: {message.value}"
+        except Exception:
+            log.debug("mic: waveInGetErrorTextW failed", exc_info=True)
+            return f"winmm rc={code}"
+
+    def open(self) -> None:
+        if self._open:
+            return
+        from ctypes import wintypes
+
+        winmm = ctypes.WinDLL("winmm")
+
+        class WAVEFORMATEX(ctypes.Structure):
+            _fields_ = [
+                ("wFormatTag", wintypes.WORD),
+                ("nChannels", wintypes.WORD),
+                ("nSamplesPerSec", wintypes.DWORD),
+                ("nAvgBytesPerSec", wintypes.DWORD),
+                ("nBlockAlign", wintypes.WORD),
+                ("wBitsPerSample", wintypes.WORD),
+                ("cbSize", wintypes.WORD),
+            ]
+
+        class WAVEHDR(ctypes.Structure):
+            _fields_ = [
+                ("lpData", ctypes.c_void_p),
+                ("dwBufferLength", wintypes.DWORD),
+                ("dwBytesRecorded", wintypes.DWORD),
+                ("dwUser", ctypes.c_void_p),
+                ("dwFlags", wintypes.DWORD),
+                ("dwLoops", wintypes.DWORD),
+                ("lpNext", ctypes.c_void_p),
+                ("reserved", ctypes.c_void_p),
+            ]
+
+        winmm.waveInOpen.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.UINT,
+            ctypes.POINTER(WAVEFORMATEX),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        winmm.waveInOpen.restype = wintypes.UINT
+        winmm.waveInPrepareHeader.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(WAVEHDR),
+            wintypes.UINT,
+        ]
+        winmm.waveInPrepareHeader.restype = wintypes.UINT
+        winmm.waveInAddBuffer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(WAVEHDR),
+            wintypes.UINT,
+        ]
+        winmm.waveInAddBuffer.restype = wintypes.UINT
+        winmm.waveInStart.argtypes = [ctypes.c_void_p]
+        winmm.waveInStart.restype = wintypes.UINT
+        winmm.waveInStop.argtypes = [ctypes.c_void_p]
+        winmm.waveInStop.restype = wintypes.UINT
+        winmm.waveInReset.argtypes = [ctypes.c_void_p]
+        winmm.waveInReset.restype = wintypes.UINT
+        winmm.waveInUnprepareHeader.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(WAVEHDR),
+            wintypes.UINT,
+        ]
+        winmm.waveInUnprepareHeader.restype = wintypes.UINT
+        winmm.waveInClose.argtypes = [ctypes.c_void_p]
+        winmm.waveInClose.restype = wintypes.UINT
+        winmm.waveInGetErrorTextW.argtypes = [
+            wintypes.UINT,
+            wintypes.LPWSTR,
+            wintypes.UINT,
+        ]
+        winmm.waveInGetErrorTextW.restype = wintypes.UINT
+
+        handle = ctypes.c_void_p()
+        fmt = WAVEFORMATEX(
+            1,  # PCM
+            1,  # mono
+            SRC_RATE,
+            SRC_RATE * 2,
+            2,
+            16,
+            0,
+        )
+        rc = winmm.waveInOpen(
+            ctypes.byref(handle),
+            wintypes.UINT(_winmm_device_id(self.device_name or "")),
+            ctypes.byref(fmt),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            0,  # CALLBACK_NULL
+        )
+        if rc != 0:
+            raise RuntimeError(self._error_text(winmm, rc))
+        self._winmm = winmm
+        self._WAVEHDR = WAVEHDR
+        self._handle = handle
+        self._buffers = []
+        self._headers = []
+        size = self.CHUNK_FRAMES * 2
+        for _ in range(self.BUFFER_COUNT):
+            buffer = ctypes.create_string_buffer(size)
+            header = WAVEHDR()
+            header.lpData = ctypes.cast(buffer, ctypes.c_void_p)
+            header.dwBufferLength = size
+            rc = winmm.waveInPrepareHeader(
+                self._handle, ctypes.byref(header), ctypes.sizeof(WAVEHDR)
+            )
+            if rc != 0:
+                self._close_handles()
+                raise RuntimeError(self._error_text(winmm, rc))
+            rc = winmm.waveInAddBuffer(
+                self._handle, ctypes.byref(header), ctypes.sizeof(WAVEHDR)
+            )
+            if rc != 0:
+                self._close_handles()
+                raise RuntimeError(self._error_text(winmm, rc))
+            self._buffers.append(buffer)
+            self._headers.append(header)
+        rc = winmm.waveInStart(self._handle)
+        if rc != 0:
+            self._close_handles()
+            raise RuntimeError(self._error_text(winmm, rc))
+        self._open = True
+        log.info(
+            "mic: winmm capture opened (48 kHz mono, device=%r)",
+            self.device_name or "<default>",
+        )
+
+    def read_chunk(self, timeout: float = 0.25) -> np.ndarray | None:
+        """Wait for one completed buffer and return it as float32 mono."""
+        if not self._open:
+            return None
+        deadline = time.monotonic() + timeout
+        while not self._close_requested():
+            for header in self._headers:
+                if not (header.dwFlags & 0x0001):  # WHDR_DONE
+                    continue
+                recorded = int(header.dwBytesRecorded)
+                if recorded > 0:
+                    raw = ctypes.string_at(header.lpData, recorded)
+                    samples = (
+                        np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                    )
+                else:
+                    samples = np.zeros(0, dtype=np.float32)
+                header.dwFlags &= ~0x0001
+                header.dwBytesRecorded = 0
+                rc = self._winmm.waveInAddBuffer(
+                    self._handle,
+                    ctypes.byref(header),
+                    ctypes.sizeof(self._WAVEHDR),
+                )
+                if rc != 0:
+                    log.warning(
+                        "mic: re-queue buffer failed: %s",
+                        self._error_text(self._winmm, rc),
+                    )
+                    return None
+                if len(samples):
+                    return samples
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.003)
+        return None
+
+    def _close_requested(self) -> bool:
+        return bool(getattr(self, "_closing", False))
+
+    def close(self) -> None:
+        if self._winmm is None and self._handle is None:
+            return
+        self._closing = True
+        try:
+            if self._handle is not None:
+                self._winmm.waveInStop(self._handle)
+                self._winmm.waveInReset(self._handle)
+                for header in self._headers:
+                    self._winmm.waveInUnprepareHeader(
+                        self._handle,
+                        ctypes.byref(header),
+                        ctypes.sizeof(self._WAVEHDR),
+                    )
+                self._winmm.waveInClose(self._handle)
+        except Exception:
+            log.debug("mic: close error", exc_info=True)
+        self._handle = None
+        self._headers = []
+        self._buffers = []
+        self._open = False
+        self._closing = False
+        log.info("mic: winmm capture closed")
+
+    def _close_handles(self) -> None:
+        try:
+            if self._handle is not None:
+                self._winmm.waveInClose(self._handle)
+        except Exception:
+            log.debug("mic: cleanup close error", exc_info=True)
+        self._handle = None
+        self._headers = []
+        self._buffers = []
+
+
+class MicCaptureThread(threading.Thread):
+    """Background thread that keeps feeding the latest microphone chunks."""
+
+    def __init__(self, device_name: str | None = None) -> None:
+        super().__init__(name="mic-capture", daemon=True)
+        # NB: must not be named `_stop` — that would shadow threading.Thread's
+        # internal `_stop` method and break Thread.join() with a TypeError.
+        self._stop_event = threading.Event()
+        self._queue: queue.Queue = queue.Queue(maxsize=16)
+        self.device_name = (device_name or "").strip() or None
+        self.error: str | None = None
+
+    def run(self) -> None:
+        capture = WinMMMicCapture(self.device_name)
+        try:
+            capture.open()
+        except Exception as exc:
+            self.error = str(exc)
+            log.warning("mic: cannot open microphone %r: %r", self.device_name, exc)
+            log.debug("mic: open failure details", exc_info=True)
+            return
+        try:
+            while not self._stop_event.is_set():
+                chunk = capture.read_chunk(timeout=0.1)
+                if chunk is None:
+                    continue
+                try:
+                    self._queue.put_nowait(chunk.astype(np.float32, copy=False))
+                except queue.Full:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        self._queue.put_nowait(chunk)
+                    except queue.Full:
+                        pass
+        except Exception as exc:
+            self.error = str(exc)
+            log.warning("mic: capture loop failed: %r", exc)
+            log.debug("mic: capture loop details", exc_info=True)
+        finally:
+            capture.close()
+
+    def stop_capture(self) -> None:
+        self._stop_event.set()
+
+    def latest(self) -> np.ndarray | None:
+        """Return the most recently captured chunk, dropping older ones."""
+        latest: np.ndarray | None = None
+        while True:
+            try:
+                latest = self._queue.get_nowait()
+            except queue.Empty:
+                return latest
+
+
+class EchoSuppressor:
+    """WebRTC AEC3 wrapper: suppresses far-end echo from near-end mic audio."""
+
+    FRAME = 480  # 10 ms at 48 kHz
+
+    def __init__(self, stream_delay_ms: int = 60) -> None:
+        from pywebrtc_audio import AudioProcessor
+
+        self._proc = AudioProcessor(
+            sample_rate=SRC_RATE,
+            echo_cancellation=True,
+            noise_suppression=False,
+            auto_gain_control=False,
+            high_pass_filter=True,
+            stream_delay_ms=stream_delay_ms,
+        )
+
+    def process(self, near: np.ndarray, far: np.ndarray) -> np.ndarray:
+        near32 = np.ascontiguousarray(near, dtype=np.float32)
+        far32 = np.ascontiguousarray(far, dtype=np.float32)
+        total = len(near32)
+        if total == 0:
+            return np.zeros(0, dtype=np.float32)
+        if len(far32) < total:
+            far32 = np.concatenate(
+                [far32, np.zeros(total - len(far32), dtype=np.float32)]
+            )
+        elif len(far32) > total:
+            far32 = far32[:total]
+        padded = ((total + self.FRAME - 1) // self.FRAME) * self.FRAME
+        if padded != total:
+            tail = padded - total
+            near32 = np.concatenate([near32, np.zeros(tail, dtype=np.float32)])
+            far32 = np.concatenate([far32, np.zeros(tail, dtype=np.float32)])
+        out = np.empty(padded, dtype=np.float32)
+        for start in range(0, padded, self.FRAME):
+            processed = self._proc.process(
+                near32[start : start + self.FRAME],
+                far32[start : start + self.FRAME],
+            )
+            out[start : start + self.FRAME] = np.asarray(
+                processed, dtype=np.float32
+            ).reshape(-1)[: self.FRAME]
+        return np.ascontiguousarray(out[:total])
+
+
+class PassthroughSuppressor:
+    """Fallback used when pywebrtc_audio is unavailable."""
+
+    def process(self, near: np.ndarray, _far: np.ndarray) -> np.ndarray:
+        return np.asarray(near, dtype=np.float32)
+
+
+def _open_wave_writer(path: Path):
+    """Open a call-recording WAV writer.
+
+    The writer is kept open for the whole call and closed by
+    CallRecorder.stop(), so it cannot use a `with` block here.
+    """
+    return wave.open(str(path), "wb")
+
+
+class CallRecorder:
+    """Writes a stereo 48 kHz WAV: L = caller loopback, R = user mic after AEC."""
+
+    def __init__(self, directory: Path, ui: ConsoleUI | TkUI) -> None:
+        self.directory = Path(directory).expanduser()
+        self.ui = ui
+        self.path: Path | None = None
+        self.started_at: datetime | None = None
+        self.info: CallInfo | None = None
+        self.failed = False
+        self._wav = None
+        self._frames = 0
+
+    @property
+    def active(self) -> bool:
+        return self._wav is not None
+
+    def start(
+        self, info: CallInfo | None = None, started_at: datetime | None = None
+    ) -> Path | None:
+        if self._wav is not None:
+            return self.path
+        self.failed = False
+        self.started_at = started_at or datetime.now()
+        self.info = info
+        self._frames = 0
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            stem = build_call_stem(self.started_at, info)
+            path = self.directory / f"{stem}.wav"
+            counter = 2
+            while path.exists():
+                path = self.directory / f"{stem}_{counter}.wav"
+                counter += 1
+            wav_file = _open_wave_writer(path)
+            wav_file.setnchannels(2)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(SRC_RATE)
+            self._wav = wav_file
+            self.path = path
+            log.info("record: started %s", path)
+            return path
+        except Exception as exc:
+            self.failed = True
+            log.exception("record: cannot start recording")
+            self.ui.set_status(
+                "warn", f"Запись: не удалось создать файл ({exc.__class__.__name__})"
+            )
+            return None
+
+    def write(self, left: np.ndarray, right: np.ndarray) -> None:
+        if self._wav is None or self.failed:
+            return
+        try:
+            count = min(len(left), len(right))
+            if count == 0:
+                return
+            left_i = np.rint(np.clip(left[:count], -1.0, 1.0) * 32767.0).astype("<i2")
+            right_i = np.rint(np.clip(right[:count], -1.0, 1.0) * 32767.0).astype("<i2")
+            stereo = np.empty(count * 2, dtype="<i2")
+            stereo[0::2] = left_i
+            stereo[1::2] = right_i
+            self._wav.writeframes(stereo.tobytes())
+            self._frames += count
+        except Exception as exc:
+            self.failed = True
+            log.exception("record: write failed")
+            self.ui.set_status(
+                "warn", f"Запись: ошибка записи ({exc.__class__.__name__})"
+            )
+            self.stop()
+
+    def stop(self) -> Path | None:
+        wav_file = self._wav
+        self._wav = None
+        path = self.path
+        if wav_file is not None:
+            try:
+                wav_file.close()
+            except Exception:
+                log.debug("record: close failed", exc_info=True)
+            duration = self._frames / SRC_RATE
+            log.info(
+                "record: stopped %s (%.1f s, %d frames)", path, duration, self._frames
+            )
+        return path
+
+
+class RecordingController:
+    """Coordinates call detection, manual toggle, mic, AEC and WAV recording.
+
+    A "session" runs while the caller is audible: recording plus both Deepgram
+    streams. The session starts automatically when loopback speech is detected
+    (VAD) or a Phone Link call is reported, and stops when the call ends or
+    after `idle_stop_seconds` of silence. All start/stop requests are turned
+    into real state changes on the next audio worker tick (100 ms), so state
+    changes are serialized with chunks.
+    """
+
+    def __init__(
+        self,
+        recorder: CallRecorder,
+        ui: ConsoleUI | TkUI,
+        *,
+        user_audio_callback=None,
+        active_callback=None,
+        suppressor_factory=None,
+        mic_factory=None,
+        mic_device: str | None = None,
+        idle_stop_seconds: float = DEFAULT_IDLE_STOP_SECONDS,
+    ) -> None:
+        self.recorder = recorder
+        self.ui = ui
+        self.user_audio_callback = user_audio_callback
+        self.active_callback = active_callback
+        self._suppressor_factory = suppressor_factory
+        self._mic_factory = mic_factory
+        self.mic_device = (mic_device or "").strip() or None
+        self.idle_stop_seconds = idle_stop_seconds
+        self._lock = threading.RLock()
+        self._auto_info: CallInfo | None = None
+        self._manual = False
+        self._auto_active = False
+        self._auto_suppressed = False
+        self._recording = False
+        self._suppressor = None
+        self._mic: MicCaptureThread | None = None
+        self._downsampler = Downampler()
+        self._last_mic_missing_log = 0.0
+        self._closed = False
+        # Session detection state (touched only from the audio worker thread).
+        preroll_chunks = max(1, int(PREROLL_SECONDS * 1000 / CHUNK_MS))
+        self._preroll: deque[np.ndarray] = deque(maxlen=preroll_chunks)
+        self.pending_preroll: list[bytes] = []  # 16 kHz PCM handed to the streams
+        self._vad_hits = 0
+        self._vad_active = False
+        self._last_sound = 0.0
+        self._idle_reported = 0
+        ui.record_toggle_callback = self.toggle_manual
+
+    @property
+    def recording(self) -> bool:
+        return self._recording
+
+    @property
+    def auto_call_active(self) -> bool:
+        return self._auto_active
+
+    def _desired_info(self) -> CallInfo | None:
+        with self._lock:
+            if self._manual:
+                return CallInfo()
+            if self._vad_active:
+                # Speech heard: restart even after an auto-stop (new session).
+                if self._auto_active and self._auto_info:
+                    return self._auto_info
+                return CallInfo()
+            if self._auto_active and not self._auto_suppressed:
+                return self._auto_info or CallInfo()
+            return None
+
+    def set_auto_call(self, info: CallInfo) -> None:
+        with self._lock:
+            if self._auto_active and self._auto_info == info:
+                return
+            self._auto_active = True
+            self._auto_info = info
+            self._auto_suppressed = False
+        log.info(
+            "record: call detected (direction=%s, contact=%s)",
+            info.direction,
+            info.contact,
+        )
+
+    def clear_auto_call(self) -> None:
+        with self._lock:
+            if not self._auto_active:
+                return
+            self._auto_active = False
+            self._auto_info = None
+            self._auto_suppressed = False
+        log.info("record: call ended")
+
+    def toggle_manual(self) -> None:
+        with self._lock:
+            desired = self._desired_info() is not None
+            if desired:
+                self._manual = False
+                if self._auto_active:
+                    self._auto_suppressed = True
+            else:
+                self._manual = True
+            manual = self._manual
+        log.info(
+            "record: manual toggle -> recording=%s (manual=%s)",
+            not desired,
+            manual,
+        )
+        if desired:
+            self.ui.set_status("info", "Запись: остановка…")
+
+    def on_tick(self, left_mono: np.ndarray) -> None:
+        """Called from the audio worker: detect the session and process one chunk."""
+        closed = self._closed
+        if closed:
+            return
+        now = time.monotonic()
+        peak_db = peak_db_of(left_mono)
+        with self._lock:
+            recording = self._recording
+            if not recording:
+                # Idle: keep the pre-roll buffer and watch for speech start.
+                self._preroll.append(np.asarray(left_mono))
+                if peak_db > SPEECH_START_DB:
+                    self._vad_hits += 1
+                else:
+                    self._vad_hits = 0
+                if self._vad_hits >= SPEECH_START_CHUNKS:
+                    self._vad_hits = 0
+                    self._vad_active = True
+                    log.info(
+                        "session: caller audio detected (%.1f dB peak) -> session start",
+                        peak_db,
+                    )
+            elif peak_db > SPEECH_ACTIVE_DB:
+                self._last_sound = now
+                self._idle_reported = 0
+            else:
+                silent_for = now - self._last_sound
+                if silent_for > self.idle_stop_seconds:
+                    log.info("session: stopping after %.0f s of silence", silent_for)
+                    self.ui.set_status(
+                        "warn",
+                        f"Автостоп: тишина {int(silent_for)} с — "
+                        "запись остановлена, стримы закрыты",
+                    )
+                    self._manual = False
+                    self._vad_active = False
+                    if self._auto_active:
+                        self._auto_suppressed = True
+                elif silent_for >= 15 and int(silent_for) // 15 > self._idle_reported:
+                    self._idle_reported = int(silent_for) // 15
+                    remaining = max(0, int(self.idle_stop_seconds - silent_for))
+                    self.ui.set_status(
+                        "info",
+                        f"Тишина {int(silent_for)} с · автостоп через {remaining} с",
+                    )
+        desired = self._desired_info()
+        if desired is not None and not recording:
+            self._start_recording(desired)
+            recording = self._recording
+        elif desired is None and recording:
+            self._stop_recording()
+            recording = False
+        if not recording:
+            return
+        with self._lock:
+            recorder = self.recorder
+            suppressor = self._suppressor
+            mic = self._mic
+        if recorder is None or suppressor is None:
+            return
+        mic_chunk = mic.latest() if mic is not None else None
+        if mic_chunk is None:
+            mic_error = getattr(mic, "error", None) if mic is not None else None
+            if mic_error and now - self._last_mic_missing_log > 30:
+                self._last_mic_missing_log = now
+                log.warning("record: microphone unavailable: %s", mic_error)
+                self.ui.set_status(
+                    "warn",
+                    "Микрофон недоступен — в записи будет только собеседник",
+                )
+            mic_chunk = np.zeros(len(left_mono), dtype=np.float32)
+        else:
+            if len(mic_chunk) != len(left_mono):
+                # Align chunk lengths; take the most recent samples.
+                if len(mic_chunk) > len(left_mono):
+                    mic_chunk = mic_chunk[-len(left_mono) :]
+                else:
+                    mic_chunk = np.concatenate(
+                        [
+                            np.zeros(len(left_mono) - len(mic_chunk), np.float32),
+                            mic_chunk,
+                        ]
+                    )
+        try:
+            self.ui.set_mic_level(peak_db_of(mic_chunk))
+        except Exception:
+            log.debug("record: mic level update failed", exc_info=True)
+        try:
+            aec = suppressor.process(mic_chunk, left_mono)
+        except Exception:
+            log.exception("record: AEC failed; falling back to raw mic")
+            aec = np.asarray(mic_chunk, dtype=np.float32)
+        recorder.write(left_mono, aec)
+        down = self._downsampler.process(aec)
+        if down and self.user_audio_callback is not None:
+            try:
+                self.user_audio_callback(down)
+            except Exception:
+                log.debug("record: user audio callback failed", exc_info=True)
+
+    def _start_recording(self, info: CallInfo) -> None:
+        suppressor = None
+        if self._suppressor_factory is not None:
+            try:
+                suppressor = self._suppressor_factory()
+            except Exception as exc:
+                log.warning("record: AEC unavailable: %r", exc)
+                log.debug("record: AEC init details", exc_info=True)
+        else:
+            try:
+                suppressor = EchoSuppressor()
+            except Exception as exc:
+                log.warning("record: AEC unavailable: %r", exc)
+                log.debug("record: AEC init details", exc_info=True)
+                self.ui.set_status(
+                    "warn", "Подавление эха недоступно — микрофон пишется как есть"
+                )
+        if suppressor is None:
+            suppressor = PassthroughSuppressor()
+        if self._mic_factory is not None:
+            mic = self._mic_factory()
+        else:
+            mic = MicCaptureThread(self.mic_device)
+        if hasattr(mic, "start"):
+            mic.start()
+        path = self.recorder.start(info)
+        if path is None:
+            if hasattr(mic, "stop_capture"):
+                mic.stop_capture()
+            return
+        with self._lock:
+            self._suppressor = suppressor
+            self._mic = mic
+            self._downsampler = Downampler()
+            self._recording = True
+            self._last_sound = time.monotonic()
+            self._idle_reported = 0
+            # Hand the pre-roll to the streams so the first phrase is kept.
+            preroll = list(self._preroll)
+            self._preroll.clear()
+        preroll_downsampler = Downampler()
+        self.pending_preroll = [
+            chunk
+            for chunk in (preroll_downsampler.process(part) for part in preroll)
+            if chunk
+        ]
+        for part in preroll:
+            self.recorder.write(part, np.zeros(len(part), dtype=np.float32))
+        if preroll:
+            log.info(
+                "session: wrote %.1f s of pre-roll into the recording",
+                len(preroll) * CHUNK_MS / 1000.0,
+            )
+        log.info(
+            "record: recording started (direction=%s, contact=%s, path=%s)",
+            info.direction,
+            info.contact,
+            path,
+        )
+        self.ui.set_recording(True, path)
+        self.ui.set_status("ok", f"Запись разговора: {path.name}")
+        if self.active_callback is not None:
+            self.active_callback(True)
+
+    def _stop_recording(self) -> None:
+        with self._lock:
+            if not self._recording:
+                return
+            self._recording = False
+            mic = self._mic
+            self._mic = None
+            self._suppressor = None
+            self._vad_active = False
+            self._vad_hits = 0
+            self._preroll.clear()
+            self.pending_preroll = []
+        path = self.recorder.stop()
+        if mic is not None:
+            mic.stop_capture()
+            if isinstance(mic, threading.Thread):
+                mic.join(timeout=1.0)
+        self.ui.set_recording(False, path)
+        if path is not None:
+            self.ui.set_status("info", f"Запись сохранена: {path.name}")
+        log.info("record: recording stopped (%s)", path)
+        if self.active_callback is not None:
+            self.active_callback(False)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._manual = False
+            self._auto_active = False
+            self._auto_info = None
+            self._auto_suppressed = False
+            recording = self._recording
+            mic = self._mic
+            if recording:
+                self._stop_recording()
+                return
+        if mic is not None and hasattr(mic, "stop_capture"):
+            mic.stop_capture()
+
+
+PHONE_LINK_WINDOW_NAMES = ("Связь с телефоном", "Phone Link")
+HISTORY_DIRECTION_LABELS = {
+    "входящий": "incoming",
+    "исходящий": "outgoing",
+    "пропущенный": "missed",
+    "incoming": "incoming",
+    "outgoing": "outgoing",
+    "missed": "missed",
+}
+ACTIVE_CALL_TEXT_MARKERS = (
+    "завершить вызов",
+    "завершить звонок",
+    "отключить звонок",
+    "сбросить вызов",
+    "end call",
+    "hang up",
+)
+ACTIVE_CALL_ID_MARKERS = (
+    "hangup",
+    "endcall",
+    "end_call",
+    "calltimer",
+    "callduration",
+    "call_duration",
+    "activespeaker",
+)
+
+
+def parse_history_item_name(name: str) -> CallInfo | None:
+    """Parse a Phone Link call-history item name into direction and contact.
+
+    Example: "Людмила Любимая, Исходящий, 29.12.2026 в 19:08".
+    """
+    if not name:
+        return None
+    parts = [part.strip() for part in name.split(",")]
+    if len(parts) < 2:
+        return None
+    direction: str | None = None
+    for part in parts[1:]:
+        lowered = part.lower()
+        for label, code in HISTORY_DIRECTION_LABELS.items():
+            if label in lowered:
+                direction = code
+                break
+        if direction:
+            break
+    if direction is None:
+        return None
+    contact = parts[0] or None
+    return CallInfo(direction=direction, contact=contact)
+
+
+def has_active_call_marker(entries: list[tuple[str, str]]) -> bool:
+    """Return True if any (automation_id, name) pair indicates an active call."""
+    for automation_id, name in entries:
+        aid = (automation_id or "").lower()
+        text = (name or "").lower()
+        if any(marker in aid for marker in ACTIVE_CALL_ID_MARKERS):
+            return True
+        if any(marker in text for marker in ACTIVE_CALL_TEXT_MARKERS):
+            return True
+    return False
+
+
+def _uia_attr(control, attribute: str) -> str:
+    """Read a UI Automation property, returning '' when the element is gone."""
+    try:
+        return str(getattr(control, attribute) or "")
+    except Exception:
+        log.debug("callwatch: cannot read %s", attribute, exc_info=True)
+        return ""
+
+
+def _uia_children(control) -> list:
+    """Return the children of a UIA element ([] when it has gone)."""
+    try:
+        return list(control.GetChildren())
+    except Exception:
+        log.debug("callwatch: cannot get children", exc_info=True)
+        return []
+
+
+def _walk_uia_controls(root, max_depth: int = 10, max_controls: int = 600):
+    """Yield (automation_id, name) pairs for a UI Automation subtree."""
+    stack = [(root, 0)]
+    seen = 0
+    while stack and seen < max_controls:
+        control, depth = stack.pop()
+        seen += 1
+        yield _uia_attr(control, "AutomationId"), _uia_attr(control, "Name")
+        if depth >= max_depth:
+            continue
+        for child in reversed(_uia_children(control)):
+            stack.append((child, depth + 1))
+
+
+def read_latest_history_entry(main_window) -> CallInfo | None:
+    """Read the newest call-history item (contact + direction) from Phone Link."""
+    try:
+        history = main_window.ListControl(AutomationId="CallHistory")
+        if not history.Exists(0):
+            return None
+        for group in _uia_children(history):
+            for item in _uia_children(group):
+                if _uia_attr(item, "ControlTypeName") != "ListItemControl":
+                    continue
+                parsed = parse_history_item_name(_uia_attr(item, "Name"))
+                if parsed is not None:
+                    return parsed
+    except Exception:
+        log.debug("callwatch: cannot read call history", exc_info=True)
+    return None
+
+
+def detect_active_phone_call(auto) -> CallInfo | None:
+    """Detect an active Phone Link call using the UI Automation tree."""
+    try:
+        windows = auto.GetRootControl().GetChildren()
+    except Exception:
+        log.debug("callwatch: cannot list top-level windows", exc_info=True)
+        return None
+    main = None
+    for window in windows:
+        if _uia_attr(window, "Name") in PHONE_LINK_WINDOW_NAMES:
+            main = window
+            break
+    if main is None:
+        return None
+    pid = _uia_attr(main, "ProcessId")
+    if not pid:
+        return None
+    phone_windows = [w for w in windows if _uia_attr(w, "ProcessId") == pid]
+    entries: list[tuple[str, str]] = []
+    window_titles = [_uia_attr(w, "Name") for w in phone_windows]
+    for window in phone_windows:
+        entries.extend(_walk_uia_controls(window))
+    if not has_active_call_marker(entries):
+        return None
+    fallback = read_latest_history_entry(main) or CallInfo()
+    direction = fallback.direction
+    contact = fallback.contact
+    explicit_direction: str | None = None
+    explicit_contact: str | None = None
+    for automation_id, name in entries:
+        lowered = name.lower()
+        if "входящ" in lowered or "incoming call" in lowered:
+            explicit_direction = "incoming"
+        elif "исходящ" in lowered or "outgoing call" in lowered:
+            explicit_direction = "outgoing"
+        aid = automation_id.lower()
+        if (
+            name
+            and "calllogsdisplayname" not in aid
+            and any(key in aid for key in ("callername", "contactname", "displayname"))
+        ):
+            explicit_contact = name
+    if explicit_direction is not None:
+        direction = explicit_direction
+    if explicit_contact:
+        contact = explicit_contact
+    if contact is None:
+        for title in window_titles:
+            if (
+                title
+                and title not in PHONE_LINK_WINDOW_NAMES
+                and title.lower() not in ("вызов", "calling", "call", "звонок")
+            ):
+                contact = title
+                break
+    return CallInfo(direction=direction, contact=contact)
+
+
+class PhoneLinkWatcher:
+    """Background poller turning Phone Link active-call state into callbacks."""
+
+    POLL_INTERVAL_S = 2.0
+
+    def __init__(self, on_change, stop: threading.Event) -> None:
+        self.on_change = on_change
+        self.stop = stop
+        self._thread = threading.Thread(
+            target=self._run, name="phone-link-watch", daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout=timeout)
+
+    def _run(self) -> None:
+        try:
+            import uiautomation as auto
+        except Exception as exc:
+            log.info("callwatch: uiautomation unavailable: %r", exc)
+            log.debug("callwatch: uiautomation import details", exc_info=True)
+            return
+        try:
+            auto.Logger.SetLogFile("")
+            auto.SetGlobalSearchTimeout(0.5)
+        except Exception:
+            log.debug("callwatch: cannot configure uiautomation", exc_info=True)
+        last_active = False
+        last_info: CallInfo | None = None
+        failures = 0
+        while not self.stop.is_set():
+            info: CallInfo | None = None
+            try:
+                info = detect_active_phone_call(auto)
+                failures = 0
+            except Exception:
+                failures += 1
+                if failures in (1, 10):
+                    log.debug("callwatch: poll failed", exc_info=True)
+                info = None
+            active = info is not None
+            if active != last_active or (active and info != last_info):
+                log.info(
+                    "callwatch: active=%s direction=%s contact=%s",
+                    active,
+                    info.direction if info else None,
+                    info.contact if info else None,
+                )
+                last_active = active
+                last_info = info
+                try:
+                    self.on_change(info)
+                except Exception:
+                    log.exception("callwatch: callback failed")
+            self.stop.wait(self.POLL_INTERVAL_S)
+
+
 def audio_thread_worker(
     mode: str,
     wav_path: Path | None,
@@ -1278,6 +3377,7 @@ def audio_thread_worker(
     ui: ConsoleUI | TkUI,
     stop: threading.Event,
     pause: threading.Event,
+    recording_controller: RecordingController | None = None,
 ) -> None:
     """Produce 16 kHz PCM chunks into the asyncio queue; None on EOF (file mode).
 
@@ -1433,6 +3533,11 @@ def audio_thread_worker(
                     ui.set_status("ok", f"Звук идёт с: {source_name!r}")
                     last_source = source_name
                 handle_level(mono, source_name, device_levels)
+                if recording_controller is not None:
+                    try:
+                        recording_controller.on_tick(mono)
+                    except Exception:
+                        log.exception("record: controller tick failed")
                 chunk = downsampler.process(mono)
                 if chunk:
                     push(chunk)
@@ -1441,6 +3546,11 @@ def audio_thread_worker(
         log.exception("audio thread failed")
         stop.set()
     finally:
+        if recording_controller is not None:
+            try:
+                recording_controller.shutdown()
+            except Exception:
+                log.exception("record: shutdown failed")
         if mode == "file":
 
             def _put_eof() -> None:
@@ -1460,6 +3570,62 @@ def audio_thread_worker(
 # ---------------------------------------------------------------------------
 
 
+class StreamRunner:
+    """Lazily starts/stops an asyncio stream task fed from its own queue.
+
+    The task is created on demand (session start) and closed via an EOF
+    sentinel (session stop), so nothing is sent to the API while idle.
+    """
+
+    def __init__(self, name: str, factory) -> None:
+        self.name = name
+        self._factory = factory  # () -> coroutine, called in the loop thread
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+        self.task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        """Drop stale chunks and start the stream task (loop thread only)."""
+        if self.task is not None and not self.task.done():
+            return
+        while True:
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self.task = asyncio.create_task(self._factory(), name=self.name)
+
+    def request_stop(self) -> None:
+        """Ask the stream to close by queuing the EOF sentinel."""
+        if self.task is None or self.task.done():
+            return
+        try:
+            self.queue.put_nowait(None)
+        except asyncio.QueueFull:
+            log.warning("%s: queue full, cannot send EOF cleanly", self.name)
+
+    async def wait(self, timeout: float) -> None:
+        """Wait for the task to finish; cancel it if it does not."""
+        if self.task is None:
+            return
+        try:
+            await asyncio.wait_for(self.task, timeout=timeout)
+        except asyncio.CancelledError:
+            log.debug("%s: cancelled while waiting for shutdown", self.name)
+        except Exception:
+            log.debug("%s: did not stop cleanly", self.name, exc_info=True)
+            self.task.cancel()
+            try:
+                await self.task
+            except (asyncio.CancelledError, Exception):
+                log.debug("%s: cancellation cleanup", self.name, exc_info=True)
+
+
+async def _wait_for_stop(stop: threading.Event) -> None:
+    """Wait for a threading.Event inside the asyncio loop."""
+    while not stop.is_set():
+        await asyncio.sleep(0.2)
+
+
 async def run_pipeline(
     settings: Settings,
     ui: ConsoleUI | TkUI,
@@ -1469,6 +3635,7 @@ async def run_pipeline(
     transcript_dir: Path,
 ) -> None:
     """Wire audio -> Deepgram -> translator -> UI and run until stopped."""
+    loop = asyncio.get_running_loop()
     writer = TranscriptWriter(transcript_dir, settings, ui)
     writer.prepare()
     if not writer.failed:
@@ -1501,32 +3668,180 @@ async def run_pipeline(
         ui.add_final(transcript)
         translation_q.put_nowait(transcript)
 
-    deepgram = DeepgramStream(settings, ui, on_final)
-    loop = asyncio.get_running_loop()
-    worker_task = asyncio.create_task(translation_worker())
-    audio_q = asyncio.Queue(maxsize=100)
-    deepgram_task = asyncio.create_task(deepgram.run(audio_q, stop, pause))
-    audio_thread = threading.Thread(
-        target=audio_thread_worker,
-        args=(
-            "file" if args.test_file else "live",
-            args.test_file,
-            args.device,
-            loop,
-            audio_q,
-            ui,
-            stop,
-            pause,
+    def on_user_final(text: str) -> None:
+        writer.write_user(text)
+        ui.add_user_final(text)
+
+    is_live = args.test_file is None
+    caller_runner = StreamRunner(
+        "caller-stt",
+        lambda: DeepgramStream(settings, ui, on_final).run(
+            caller_runner.queue, stop, pause
         ),
-        daemon=True,
     )
-    audio_thread.start()
+    user_runner = StreamRunner(
+        "user-stt",
+        lambda: DeepgramStream(
+            settings,
+            ui,
+            on_user_final,
+            language=settings.user_language,
+            side="user",
+        ).run(user_runner.queue, stop, pause),
+    )
+    worker_task = asyncio.create_task(translation_worker())
+
+    recording_controller: RecordingController | None = None
+    watcher: PhoneLinkWatcher | None = None
+    deepgram_task: asyncio.Task | None = None
+
+    def on_user_audio(data: bytes) -> None:
+        def _put() -> None:
+            try:
+                user_runner.queue.put_nowait(data)
+            except asyncio.QueueFull:
+                pass
+
+        try:
+            loop.call_soon_threadsafe(_put)
+        except RuntimeError:
+            log.debug("user-stt: loop closed, dropping chunk", exc_info=True)
+
+    def _session_streams_on() -> None:
+        """Start both Deepgram streams for a call session (loop thread only)."""
+        preroll: list[bytes] = []
+        if recording_controller is not None:
+            preroll = list(recording_controller.pending_preroll)
+            recording_controller.pending_preroll = []
+        caller_runner.start()
+        for chunk in preroll:
+            try:
+                caller_runner.queue.put_nowait(chunk)
+            except asyncio.QueueFull:
+                break
+        user_runner.start()
+        log.info(
+            "session: streams started (caller language=en, user language=%s, "
+            "preroll=%d chunks)",
+            settings.user_language,
+            len(preroll),
+        )
+
+    def _session_streams_off() -> None:
+        """Close both Deepgram streams (loop thread only)."""
+        caller_runner.request_stop()
+        user_runner.request_stop()
+        log.info("session: streams stop requested")
+
+    def on_recording_active(active: bool) -> None:
+        def _apply() -> None:
+            if active:
+                _session_streams_on()
+            else:
+                _session_streams_off()
+
+        try:
+            loop.call_soon_threadsafe(_apply)
+        except RuntimeError:
+            log.debug("session: loop closed, cannot switch streams", exc_info=True)
+
+    if is_live:
+        recording_dir = resolve_recording_dir(args, settings)
+        log.info("recording dir: %s", recording_dir)
+        recorder = CallRecorder(recording_dir, ui)
+        recording_controller = RecordingController(
+            recorder,
+            ui,
+            user_audio_callback=on_user_audio,
+            active_callback=on_recording_active,
+            mic_device=settings.mic_device,
+            idle_stop_seconds=settings.idle_stop_seconds,
+        )
+        log.info(
+            "session: idle mode (streams closed); auto start on caller speech, "
+            "auto stop after %.0f s of silence",
+            settings.idle_stop_seconds,
+        )
+        ui.set_status(
+            "info",
+            "Дежурный режим: слушаю без расходов — запись и перевод начнутся, "
+            "когда зазвучит голос",
+        )
+
+        def on_call_change(info: CallInfo | None) -> None:
+            if info is not None:
+                log.info(
+                    "call detected: direction=%s contact=%s",
+                    info.direction,
+                    info.contact,
+                )
+                writer.start_new_call(info)
+                recording_controller.set_auto_call(info)
+                name = info.contact or "контакт не определён"
+                ui.set_status("info", f"Обнаружен звонок: {name}")
+            else:
+                log.info("call ended")
+                recording_controller.clear_auto_call()
+
+        watcher = PhoneLinkWatcher(on_call_change, stop)
+        watcher.start()
+        audio_thread = threading.Thread(
+            target=audio_thread_worker,
+            args=(
+                "live",
+                None,
+                args.device,
+                loop,
+                caller_runner.queue,
+                ui,
+                stop,
+                pause,
+                recording_controller,
+            ),
+            daemon=True,
+        )
+        audio_thread.start()
+    else:
+        # File replay: keep the old always-on behaviour so the demo and the
+        # offline tests are unchanged.
+        deepgram_task = asyncio.create_task(
+            DeepgramStream(settings, ui, on_final).run(caller_runner.queue, stop, pause)
+        )
+        audio_thread = threading.Thread(
+            target=audio_thread_worker,
+            args=(
+                "file",
+                args.test_file,
+                args.device,
+                loop,
+                caller_runner.queue,
+                ui,
+                stop,
+                pause,
+                None,
+            ),
+            daemon=True,
+        )
+        audio_thread.start()
 
     try:
-        await deepgram_task
+        if deepgram_task is not None:
+            await deepgram_task
+        else:
+            await _wait_for_stop(stop)
     finally:
         if not args.test_file:
-            stop.set()  # live mode ends when Deepgram stops or window closes
+            stop.set()  # live mode ends when the window closes
+        if watcher is not None:
+            watcher.join(timeout=2.0)
+        if recording_controller is not None:
+            try:
+                recording_controller.shutdown()
+            except Exception:
+                log.exception("record: shutdown failed")
+        _session_streams_off()
+        await caller_runner.wait(timeout=5.0)
+        await user_runner.wait(timeout=3.0)
         try:
             await asyncio.wait_for(translation_q.join(), timeout=15)
         except TimeoutError:
@@ -1578,7 +3893,57 @@ async def preflight(settings: Settings) -> int:
                 print(f"✗ Deepgram: нет сети ({exc.__class__.__name__})")
                 problems += 1
 
-        if settings.openai_key:
+        if settings.provider == "openrouter":
+            if settings.openrouter_key:
+                started = time.perf_counter()
+                body = {
+                    "model": settings.openrouter_model,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "Translate the user's text into Russian. Output only the translation.",
+                        },
+                        {
+                            "role": "user",
+                            "content": "The quick brown fox jumps over the lazy dog.",
+                        },
+                    ],
+                    "max_tokens": 64,
+                    "temperature": 0.2,
+                }
+                try:
+                    response = await client.post(
+                        OPENROUTER_CHAT_URL,
+                        headers={
+                            "Authorization": f"Bearer {settings.openrouter_key}",
+                            "HTTP-Referer": "https://github.com/AlexTymosh/call-translator",
+                            "X-Title": "call-translator",
+                        },
+                        json=body,
+                    )
+                    if response.status_code == 200:
+                        text = extract_chat_text(response.json())
+                        elapsed = (time.perf_counter() - started) * 1000
+                        print(
+                            f"✓ OpenRouter: модель {settings.openrouter_model} ответила за {elapsed:.0f} мс: «{text}»"
+                        )
+                    else:
+                        try:
+                            error_body = response.json()
+                        except ValueError:
+                            error_body = {}
+                        message, _ = openai_explain(
+                            response.status_code,
+                            error_body,
+                            settings.openrouter_model,
+                            "openrouter",
+                        )
+                        print(f"✗ OpenRouter: {message}")
+                        problems += 1
+                except httpx.HTTPError as exc:
+                    print(f"✗ OpenRouter: нет сети ({exc.__class__.__name__})")
+                    problems += 1
+        elif settings.openai_key:
             started = time.perf_counter()
             body = {
                 "model": settings.openai_model,
@@ -1664,10 +4029,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Папка для сохранения транскрипций",
     )
     parser.add_argument(
+        "--recording-dir",
+        type=Path,
+        default=None,
+        help="Папка для сохранения записей звонков",
+    )
+    parser.add_argument(
         "--headless", action="store_true", help="Вывод в консоль вместо окна"
     )
     parser.add_argument(
         "--openai-model", type=str, default=None, help="Переопределить модель OpenAI"
+    )
+    parser.add_argument(
+        "--openrouter-model",
+        type=str,
+        default=None,
+        help="Переопределить модель OpenRouter",
     )
     parser.add_argument(
         "--deepgram-model",
@@ -1679,17 +4056,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def resolve_transcript_dir(args: argparse.Namespace, settings: Settings) -> Path:
-    """Resolve the transcript directory: CLI > .env > project transcripts/."""
-    if args.transcript_dir is not None:
-        directory = Path(args.transcript_dir)
-    elif settings.transcript_dir:
-        directory = Path(settings.transcript_dir)
-    else:
-        directory = DEFAULT_TRANSCRIPT_DIR
-    directory = directory.expanduser()
-    if not directory.is_absolute():
-        directory = PROJECT_ROOT / directory
-    return directory
+    """Resolve the transcript directory: CLI > .env > <data>/transcripts."""
+    cli_value = getattr(args, "transcript_dir", None)
+    if cli_value is not None or settings.transcript_dir:
+        return resolve_directory(cli_value, settings.transcript_dir, default_data_dir())
+    return resolve_data_dir(settings) / "transcripts"
 
 
 def main() -> int:
@@ -1697,6 +4068,8 @@ def main() -> int:
     settings = Settings.from_env()
     if args.openai_model:
         settings.openai_model = args.openai_model
+    if args.openrouter_model:
+        settings.openrouter_model = args.openrouter_model
     if args.deepgram_model:
         settings.deepgram_model = args.deepgram_model
 
@@ -1707,15 +4080,23 @@ def main() -> int:
     if args.check:
         return asyncio.run(preflight(settings))
 
-    log_path = setup_logging()
+    data_dir = resolve_data_dir(settings)
+    log_path = setup_logging(data_dir / "logs")
     log.info("start: args=%s", vars(args))
     log.info("project root=%s; python=%s", PROJECT_ROOT, sys.version.split()[0])
+    log.info("call data dir: %s", data_dir)
+    migrate_legacy_data(data_dir)
     log.info(
-        "settings: deepgram_model=%s openai_model=%s keys: deepgram=%s openai=%s",
+        "settings: provider=%s deepgram_model=%s openai_model=%s openrouter_model=%s "
+        "user_language=%s keys: deepgram=%s openai=%s openrouter=%s",
+        settings.provider,
         settings.deepgram_model,
         settings.openai_model,
+        settings.openrouter_model,
+        settings.user_language,
         bool(settings.deepgram_key),
         bool(settings.openai_key),
+        bool(settings.openrouter_key),
     )
     stop = threading.Event()
     pause = threading.Event()
@@ -1726,7 +4107,13 @@ def main() -> int:
     if args.headless:
         ui = ConsoleUI()
     else:
-        ui = TkUI(pause, transcript_dir=transcript_dir, log_dir=log_path.parent)
+        ui = TkUI(
+            pause,
+            transcript_dir=transcript_dir,
+            log_dir=log_path.parent,
+            settings=settings,
+            calls_dir=data_dir,
+        )
 
     problems = settings.describe_missing()
     if problems:

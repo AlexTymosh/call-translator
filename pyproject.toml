@@ -7,7 +7,9 @@ dependencies = [
     "faster-whisper>=1.2.1",
     "httpx>=0.29.0",
     "numpy==2.2.6",
+    "pywebrtc-audio>=0.2.0",
     "soundcard>=0.4.6",
+    "uiautomation>=2.0.29",
     "websockets>=17.4",
 ]
 

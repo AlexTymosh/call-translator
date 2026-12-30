@@ -6,26 +6,32 @@ import json
 import logging
 import threading
 import time
+import wave
 from datetime import datetime
 from pathlib import Path
 
 import httpx
 import live_translate as lt
 import numpy as np
+import pytest
 
 
 class UIStub:
-    """Minimal UI stub that records status messages."""
+    """Minimal UI stub that records status messages and recording events."""
 
     def __init__(self) -> None:
         self.statuses: list[tuple[str, str]] = []
         self.interims: list[str] = []
+        self.recordings: list[tuple[bool, object]] = []
 
     def set_status(self, kind: str, message: str) -> None:
         self.statuses.append((kind, message))
 
     def set_interim(self, text: str) -> None:
         self.interims.append(text)
+
+    def set_recording(self, active: bool, path=None) -> None:
+        self.recordings.append((active, path))
 
 
 # ---------------------------------------------------------------------------
@@ -483,10 +489,19 @@ def test_live_capture_monitor_adds_devices_without_duplicates() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_transcript_dir_defaults_to_project() -> None:
+def test_resolve_transcript_dir_defaults_to_documents(tmp_path: Path) -> None:
     parser = lt.parse_args([])
     directory = lt.resolve_transcript_dir(parser, lt.Settings())
-    assert directory == lt.PROJECT_ROOT / "transcripts"
+    assert directory == lt.default_data_dir() / "transcripts"
+    assert directory.name == "transcripts"
+    assert "call-translator" in str(directory)
+
+
+def test_resolve_data_dir_env_override(tmp_path: Path) -> None:
+    settings = lt.Settings(data_dir=str(tmp_path / "custom_data"))
+    assert lt.resolve_data_dir(settings) == tmp_path / "custom_data"
+    relative = lt.Settings(data_dir="rel_data")
+    assert lt.resolve_data_dir(relative) == lt.PROJECT_ROOT / "rel_data"
 
 
 def test_resolve_transcript_dir_cli_overrides_env(tmp_path: Path) -> None:
@@ -839,3 +854,1044 @@ def test_translator_empty_model_answer_warns_and_skips() -> None:
     ru, statuses = asyncio.run(scenario())
     assert ru is None
     assert any(kind == "warn" and "пустой ответ" in msg for kind, msg in statuses)
+
+
+# ---------------------------------------------------------------------------
+# Translation providers: OpenRouter support and live settings changes
+# ---------------------------------------------------------------------------
+
+
+def test_settings_openrouter_provider_from_env() -> None:
+    env = {
+        "DEEPGRAM_API_KEY": "dg",
+        "TRANSLATION_PROVIDER": "OpenRouter",
+        "OPENROUTER_API_KEY": "rk",
+        "OPENROUTER_MODEL": "openai/gpt-4o",
+    }
+    settings = lt.Settings.from_env(env)
+    assert settings.provider == "openrouter"
+    assert settings.provider_label == "OpenRouter"
+    assert settings.active_model == "openai/gpt-4o"
+    assert settings.active_api_key == "rk"
+    assert settings.describe_missing() == []
+
+
+def test_settings_unknown_provider_falls_back_to_openai() -> None:
+    settings = lt.Settings.from_env({"TRANSLATION_PROVIDER": "unknown-llm"})
+    assert settings.provider == "openai"
+    assert settings.active_model == lt.DEFAULT_OPENAI_MODEL
+    assert settings.provider_summary().startswith("OpenAI")
+
+
+def test_describe_missing_reports_openrouter_gaps() -> None:
+    no_key = lt.Settings(provider="openrouter")
+    assert any("OPENROUTER_API_KEY" in p for p in no_key.describe_missing())
+    no_model = lt.Settings(
+        provider="openrouter", openrouter_key="k", openrouter_model="  "
+    )
+    assert any("OPENROUTER_MODEL" in p for p in no_model.describe_missing())
+
+
+def test_update_env_file_updates_and_appends(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "# comment\nTRANSLATION_PROVIDER=openai\nOPENAI_MODEL=old\n", encoding="utf-8"
+    )
+    lt.update_env_file(
+        env_path,
+        {"TRANSLATION_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "rk"},
+    )
+    content = env_path.read_text(encoding="utf-8")
+    assert "# comment" in content
+    assert "TRANSLATION_PROVIDER=openrouter" in content
+    assert "OPENROUTER_API_KEY=rk" in content
+    assert "OPENAI_MODEL=old" in content
+
+
+def test_update_env_file_creates_missing_file(tmp_path: Path) -> None:
+    env_path = tmp_path / "nested" / ".env"
+    lt.update_env_file(env_path, {"A": "1"})
+    assert env_path.read_text(encoding="utf-8") == "A=1\n"
+
+
+def test_apply_settings_changes_updates_settings_and_env(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text("TRANSLATION_PROVIDER=openai\n", encoding="utf-8")
+    settings = lt.Settings()
+    lt.apply_settings_changes(
+        env_path,
+        settings,
+        "openrouter",
+        "gpt-6.1-terra",
+        "anthropic/claude-3.5-haiku",
+        "rk",
+    )
+    assert settings.provider == "openrouter"
+    assert settings.openai_model == "gpt-6.1-terra"
+    assert settings.openrouter_model == "anthropic/claude-3.5-haiku"
+    assert settings.openrouter_key == "rk"
+    assert settings.revision == 1
+    env = lt.load_env(env_path)
+    assert env["TRANSLATION_PROVIDER"] == "openrouter"
+    assert env["OPENROUTER_API_KEY"] == "rk"
+
+
+def test_apply_settings_changes_empty_key_keeps_existing(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text("OPENROUTER_API_KEY=existing\n", encoding="utf-8")
+    settings = lt.Settings(openrouter_key="existing")
+    lt.apply_settings_changes(
+        env_path, settings, "openai", "gpt-6-luna", "openai/gpt-4o-mini", ""
+    )
+    assert settings.openrouter_key == "existing"
+    assert lt.load_env(env_path)["OPENROUTER_API_KEY"] == "existing"
+
+
+def test_extract_chat_text_variants() -> None:
+    assert (
+        lt.extract_chat_text({"choices": [{"message": {"content": "Привет"}}]})
+        == "Привет"
+    )
+    assert lt.extract_chat_text({}) == ""
+    assert lt.extract_chat_text({"choices": [{"message": {}}]}) == ""
+    multi = lt.extract_chat_text(
+        {"choices": [{"message": {"content": [{"text": "a"}, " b "]}}]}
+    )
+    assert multi == "a b"
+
+
+def test_openai_explain_uses_provider_label() -> None:
+    message, retryable = lt.openai_explain(
+        401, _error_body(), "openai/gpt-4o", "openrouter"
+    )
+    assert not retryable
+    assert message.startswith("OpenRouter:")
+
+
+def test_translator_openrouter_posts_chat_completion(monkeypatch) -> None:
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(lt.asyncio, "sleep", no_sleep)
+    calls: list[dict] = []
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(
+            {"url": str(request.url), "auth": request.headers.get("authorization")}
+        )
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Привет"}}]}
+        )
+
+    async def scenario() -> str | None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            translator = lt.Translator(
+                lt.Settings(
+                    provider="openrouter",
+                    openrouter_key="rk",
+                    openrouter_model="openai/gpt-4o-mini",
+                ),
+                UIStub(),
+                client,
+            )
+            return await translator.translate("Hello")
+
+    ru = asyncio.run(scenario())
+    assert ru == "Привет"
+    assert calls[0]["url"] == lt.OPENROUTER_CHAT_URL
+    assert calls[0]["auth"] == "Bearer rk"
+    assert bodies[0]["model"] == "openai/gpt-4o-mini"
+    assert bodies[0]["messages"][0]["role"] == "system"
+
+
+def test_translator_fatal_error_resets_after_settings_change(monkeypatch) -> None:
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(lt.asyncio, "sleep", no_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "openrouter" in str(request.url):
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "Привет"}}]}
+            )
+        return httpx.Response(
+            401, json=_error_body("invalid_api_key", "Incorrect API key")
+        )
+
+    async def scenario() -> str | None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            settings = lt.Settings(openai_key="bad")
+            translator = lt.Translator(settings, UIStub(), client)
+            first = await translator.translate("Hello")
+            assert first is None
+            assert translator.fatal_error is not None
+            settings.provider = "openrouter"
+            settings.openrouter_key = "rk"
+            settings.touch()
+            return await translator.translate("Hello")
+
+    assert asyncio.run(scenario()) == "Привет"
+
+
+# ---------------------------------------------------------------------------
+# Call file names and Phone Link call info
+# ---------------------------------------------------------------------------
+
+
+def test_sanitize_filename_part_strips_bad_characters() -> None:
+    assert lt.sanitize_filename_part('Людмила <Любимая>:"/\\|?*') == "Людмила_Любимая"
+    assert lt.sanitize_filename_part("Иван  Иванов ") == "Иван_Иванов"
+    assert lt.sanitize_filename_part("...  ") == ""
+
+
+def test_build_call_stem_with_direction_and_contact() -> None:
+    started = datetime(2026, 12, 29, 19, 8, 0)
+    info = lt.CallInfo(direction="outgoing", contact="Людмила Любимая")
+    assert (
+        lt.build_call_stem(started, info)
+        == "call_2026-12-29_190800_исходящий_Людмила_Любимая"
+    )
+
+
+def test_build_call_stem_without_info() -> None:
+    assert (
+        lt.build_call_stem(datetime(2026, 12, 29, 19, 8, 0)) == "call_2026-12-29_190800"
+    )
+
+
+def test_parse_history_item_name_parses_contact_and_direction() -> None:
+    info = lt.parse_history_item_name(
+        "Людмила Любимая, Исходящий, \u200e29\u200e.\u200e12\u200e.\u200e2026 в \u200e19\u200e:\u200e08"
+    )
+    assert info == lt.CallInfo(direction="outgoing", contact="Людмила Любимая")
+    assert lt.parse_history_item_name("Мама, Входящий, вчера") == lt.CallInfo(
+        direction="incoming", contact="Мама"
+    )
+
+
+def test_parse_history_item_name_rejects_unparsable() -> None:
+    assert lt.parse_history_item_name("") is None
+    assert lt.parse_history_item_name("Просто текст без направления") is None
+
+
+def test_has_active_call_marker_ids_and_texts() -> None:
+    assert lt.has_active_call_marker([("HangUpButton", "")])
+    assert lt.has_active_call_marker([("", "Завершить вызов")])
+    assert not lt.has_active_call_marker([("CallHistory", "Недавние вызовы")])
+    assert not lt.has_active_call_marker([("", "Вызовы (CTRL+4)")])
+
+
+class _FakeControl:
+    """Minimal UI Automation control double for call detection tests."""
+
+    def __init__(
+        self,
+        name: str = "",
+        automation_id: str = "",
+        children: list | None = None,
+        process_id: int | None = None,
+        control_type: str = "TextControl",
+        exists: bool = True,
+    ) -> None:
+        self.Name = name
+        self.AutomationId = automation_id
+        self.ProcessId = process_id
+        self.ControlTypeName = control_type
+        self._children = children or []
+        self._exists = exists
+
+    def GetChildren(self) -> list:
+        return list(self._children)
+
+    def Exists(self, timeout: float = 0) -> bool:
+        return self._exists
+
+    def ListControl(self, AutomationId: str | None = None, **_kwargs):
+        for child in self._children:
+            if child.AutomationId == AutomationId:
+                return child
+        return _FakeControl(exists=False)
+
+
+class _FakeAuto:
+    def __init__(self, windows: list) -> None:
+        self._root = _FakeControl(children=windows)
+
+    def GetRootControl(self) -> _FakeControl:
+        return self._root
+
+
+def test_detect_active_phone_call_returns_none_without_marker() -> None:
+    history = _FakeControl(automation_id="CallHistory", name="Недавние вызовы")
+    main = _FakeControl(name="Связь с телефоном", process_id=15524, children=[history])
+    auto = _FakeAuto([main])
+    assert lt.detect_active_phone_call(auto) is None
+
+
+def test_detect_active_phone_call_uses_history_fallback() -> None:
+    item = _FakeControl(
+        name="Людмила Любимая, Исходящий, \u200e29\u200e.\u200e12\u200e.\u200e2026 в \u200e19\u200e:\u200e08",
+        control_type="ListItemControl",
+    )
+    history = _FakeControl(
+        automation_id="CallHistory",
+        name="Недавние вызовы",
+        children=[_FakeControl(children=[item])],
+    )
+    hangup = _FakeControl(name="Завершить вызов", automation_id="HangUpButton")
+    main = _FakeControl(
+        name="Связь с телефоном", process_id=15524, children=[history, hangup]
+    )
+    auto = _FakeAuto([main])
+    info = lt.detect_active_phone_call(auto)
+    assert info == lt.CallInfo(direction="outgoing", contact="Людмила Любимая")
+
+
+def test_phone_link_watcher_emits_call_and_end(monkeypatch) -> None:
+    # Note: uiautomation cannot be imported in the pytest main thread here
+    # (soundcard initializes COM as MTA first); the watcher imports it in its
+    # own background thread, where COM initialization succeeds.
+    stop = threading.Event()
+    events: list = []
+    watcher = lt.PhoneLinkWatcher(events.append, stop)
+    watcher.POLL_INTERVAL_S = 0.02
+    info = lt.CallInfo(direction="incoming", contact="Людмила")
+    sequence = iter([info, info, None, None])
+
+    monkeypatch.setattr(lt, "detect_active_phone_call", lambda _auto: next(sequence))
+    watcher.start()
+    deadline = time.monotonic() + 8
+    while len(events) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    watcher.join(timeout=2)
+    assert not watcher._thread.is_alive()
+    assert events == [info, None]
+
+
+# ---------------------------------------------------------------------------
+# Echo suppression and call recording
+# ---------------------------------------------------------------------------
+
+
+def test_passthrough_suppressor_returns_near_unchanged() -> None:
+    near = np.ones(5, dtype=np.float32)
+    out = lt.PassthroughSuppressor().process(near, np.zeros(5))
+    assert np.array_equal(out, near)
+
+
+def test_echo_suppressor_preserves_shape_dtype_and_length() -> None:
+    suppressor = lt.EchoSuppressor()
+    near = np.linspace(-0.5, 0.5, 4800).astype(np.float32)
+    far = np.linspace(0.5, -0.5, 4800).astype(np.float32)
+    out = suppressor.process(near, far)
+    assert out.shape == near.shape
+    assert out.dtype == np.float32
+    out_short = suppressor.process(near, far[:2400])
+    assert out_short.shape == near.shape
+    out_odd = suppressor.process(near[:1000], far)
+    assert out_odd.shape == (1000,)
+
+
+def test_echo_suppressor_attenuates_synthetic_echo() -> None:
+    suppressor = lt.EchoSuppressor()
+    rng = np.random.default_rng(3)
+    rate = lt.SRC_RATE
+    n = rate * 4
+    far = (0.1 * rng.standard_normal(n)).astype(np.float32)
+    near = np.zeros(n, dtype=np.float32)
+    delay = 4800  # 100 ms
+    near[delay:] = far[:-delay] * 0.5
+    chunks = []
+    for start in range(0, n, 4800):
+        chunks.append(
+            suppressor.process(near[start : start + 4800], far[start : start + 4800])
+        )
+    out = np.concatenate(chunks)
+    before = lt.db_of(near[rate : rate * 2])
+    after = lt.db_of(out[rate : rate * 2])
+    assert after < before - 6
+
+
+def test_call_recorder_writes_stereo_wav(tmp_path: Path) -> None:
+    recorder = lt.CallRecorder(tmp_path, UIStub())
+    path = recorder.start(
+        lt.CallInfo(direction="incoming", contact="Людмила"),
+        datetime(2026, 12, 29, 18, 0, 0),
+    )
+    assert path is not None
+    assert recorder.active
+    assert "входящий" in path.name
+    assert "Людмила" in path.name
+    recorder.write(np.full(4800, 0.25), np.full(4800, -0.25))
+    stopped = recorder.stop()
+    assert stopped == path
+    assert not recorder.active
+    with wave.open(str(path), "rb") as wav_file:
+        assert wav_file.getnchannels() == 2
+        assert wav_file.getframerate() == lt.SRC_RATE
+        frames = wav_file.getnframes()
+        assert frames == 4800
+        data = np.frombuffer(wav_file.readframes(frames), dtype="<i2").reshape(-1, 2)
+    assert data[0, 0] == 8192  # round(0.25 * 32767)
+    assert data[0, 1] == -8192
+
+
+def test_call_recorder_avoids_overwriting_existing_file(tmp_path: Path) -> None:
+    started = datetime(2026, 12, 29, 18, 0, 0)
+    first = lt.CallRecorder(tmp_path, UIStub()).start(None, started)
+    second = lt.CallRecorder(tmp_path, UIStub()).start(None, started)
+    assert first is not None and second is not None
+    assert first != second
+    assert first.exists()
+    assert second.exists()
+
+
+class _FakeMic:
+    """Deterministic microphone double for RecordingController tests."""
+
+    def __init__(self, chunk: np.ndarray | None = None, error: str | None = None):
+        self.chunk = chunk
+        self.error = error
+        self.started = False
+        self.stopped = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop_capture(self) -> None:
+        self.stopped = True
+
+    def latest(self) -> np.ndarray | None:
+        return self.chunk
+
+
+def _make_controller(
+    tmp_path: Path,
+    ui: UIStub,
+    mic: _FakeMic,
+    user_audio: list,
+    active_changes: list,
+) -> lt.RecordingController:
+    recorder = lt.CallRecorder(tmp_path, ui)
+    return lt.RecordingController(
+        recorder,
+        ui,
+        user_audio_callback=user_audio.append,
+        active_callback=active_changes.append,
+        suppressor_factory=lt.PassthroughSuppressor,
+        mic_factory=lambda: mic,
+    )
+
+
+def test_recording_controller_auto_call_starts_and_stops(tmp_path: Path) -> None:
+    ui = UIStub()
+    user_audio: list[bytes] = []
+    active_changes: list[bool] = []
+    mic = _FakeMic(chunk=np.full(4800, 0.2, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, user_audio, active_changes)
+
+    controller.on_tick(np.zeros(4800))  # no call yet: nothing happens
+    assert not controller.recording
+    assert active_changes == []
+
+    controller.set_auto_call(lt.CallInfo(direction="outgoing", contact="Людмила"))
+    controller.on_tick(np.full(4800, 0.1))
+    assert controller.recording
+    assert mic.started
+    assert active_changes == [True]
+    assert controller.recorder.path is not None
+
+    controller.on_tick(np.full(4800, 0.1))
+    assert user_audio  # mic audio was downsampled and delivered for user STT
+
+    controller.clear_auto_call()
+    controller.on_tick(np.zeros(4800))
+    assert not controller.recording
+    assert mic.stopped
+    assert active_changes == [True, False]
+
+
+def test_recording_controller_manual_toggle(tmp_path: Path) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+
+    controller.toggle_manual()
+    assert not controller.recording  # starts on the next audio tick
+    controller.on_tick(np.zeros(4800))
+    assert controller.recording
+
+    controller.toggle_manual()
+    controller.on_tick(np.zeros(4800))
+    assert not controller.recording
+
+
+def test_recording_controller_manual_stop_suppresses_auto_call(tmp_path: Path) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+
+    controller.set_auto_call(lt.CallInfo(direction="incoming"))
+    controller.on_tick(np.zeros(4800))
+    assert controller.recording
+
+    controller.toggle_manual()  # user stops the auto-started recording
+    controller.on_tick(np.zeros(4800))
+    assert not controller.recording
+
+    controller.toggle_manual()  # user starts it again manually
+    controller.on_tick(np.zeros(4800))
+    assert controller.recording
+
+
+def test_recording_controller_records_without_microphone(tmp_path: Path) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=None, error="no device")
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+
+    controller.set_auto_call(lt.CallInfo())
+    controller.on_tick(np.full(4800, 0.1))
+    assert controller.recording  # caller channel is still recorded
+    assert any(
+        kind == "warn" and "Микрофон недоступен" in msg for kind, msg in ui.statuses
+    )
+    controller.shutdown()
+    assert not controller.recording
+
+
+def test_recording_controller_shutdown_stops_active_recording(tmp_path: Path) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+    controller.set_auto_call(lt.CallInfo())
+    controller.on_tick(np.zeros(4800))
+    assert controller.recording
+    controller.shutdown()
+    assert not controller.recording
+    assert not controller.recorder.active
+    assert any(active is False for active, _ in ui.recordings)
+
+
+# ---------------------------------------------------------------------------
+# User speech in transcripts and user-side Deepgram stream
+# ---------------------------------------------------------------------------
+
+
+def test_transcript_writer_records_direction_contact_and_user(tmp_path: Path) -> None:
+    ui = UIStub()
+    settings = lt.Settings(
+        provider="openrouter", openrouter_model="openai/gpt-4o", openrouter_key="rk"
+    )
+    writer = lt.TranscriptWriter(tmp_path, settings, ui)
+    writer.start_new_call(lt.CallInfo(direction="incoming", contact="Людмила Любимая"))
+    writer.write_pair("Hello", "Привет")
+    writer.write_user("Привет, это я")
+    content = writer.path.read_text(encoding="utf-8")
+    assert "Направление: Входящий" in content
+    assert "Контакт: Людмила Любимая" in content
+    assert "OpenRouter (openai/gpt-4o)" in content
+    assert "Вы: Привет, это я" in content
+
+
+def test_transcript_writer_start_new_call_creates_fresh_file(tmp_path: Path) -> None:
+    writer = lt.TranscriptWriter(tmp_path, lt.Settings(), UIStub())
+    writer.write_pair("Hello", "Привет")
+    first_path = writer.path
+    writer.start_new_call(lt.CallInfo(direction="outgoing", contact="Мама"))
+    assert writer.path is None
+    writer.write_pair("Hi again", "Привет снова")
+    assert writer.path is not None
+    assert writer.path != first_path
+    assert "исходящий" in writer.path.name
+    assert "Мама" in writer.path.name
+
+
+def test_deepgram_user_side_params_and_messages() -> None:
+    stream = lt.DeepgramStream(
+        lt.Settings(),
+        UIStub(),
+        on_final=lambda _t: None,
+        language="multi",
+        side="user",
+    )
+    assert "language=multi" in stream._params()
+    assert stream._prefix == "Deepgram (микрофон)"
+    assert "Пауза" in stream._pause_message
+    assert "(микрофон)" in stream._pause_message
+
+
+def test_deepgram_user_side_interim_routes_to_user_sink() -> None:
+    ui = UIStub()
+    user_interims: list[str] = []
+    stream = lt.DeepgramStream(
+        lt.Settings(),
+        ui,
+        on_final=lambda _t: None,
+        side="user",
+        on_interim=user_interims.append,
+    )
+    stream._emit_interim("тест")
+    assert user_interims == ["тест"]
+    assert ui.interims == []
+
+
+def test_deepgram_caller_side_interim_goes_to_caller_sink() -> None:
+    ui = UIStub()
+    stream = lt.DeepgramStream(lt.Settings(), ui, on_final=lambda _t: None)
+    stream._emit_interim("hello")
+    assert ui.interims == ["hello"]
+
+
+# ---------------------------------------------------------------------------
+# Recording directory resolution
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Automatic call sessions: VAD start, pre-roll, idle auto-stop
+# ---------------------------------------------------------------------------
+
+
+class _FakeClock:
+    """Deterministic time source for RecordingController tests."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def test_peak_db_of_silence_and_signal() -> None:
+    assert lt.peak_db_of(np.zeros(4, dtype=np.float32)) == -180.0
+    assert lt.peak_db_of(np.empty(0, dtype=np.float32)) == -180.0
+    assert (
+        abs(lt.peak_db_of(np.full(4, 0.5, dtype=np.float32)) - 20 * np.log10(0.5))
+        < 1e-6
+    )
+
+
+def test_mic_capture_thread_join_works_after_stop() -> None:
+    # Regression: MicCaptureThread used to shadow threading.Thread._stop with
+    # an Event, so join() raised "TypeError: 'Event' object is not callable".
+    thread = lt.MicCaptureThread()
+    thread.start()
+    thread.stop_capture()
+    thread.join(timeout=3.0)
+    assert not thread.is_alive()
+
+
+def test_winmm_device_id_matches_substring(monkeypatch) -> None:
+    monkeypatch.setattr(
+        lt,
+        "list_winmm_microphones",
+        lambda: ["Microphone (2- USB 2.0 Camera)", "C-Media USB Audio Device"],
+    )
+    assert lt._winmm_device_id("") == 0xFFFFFFFF  # WAVE_MAPPER
+    assert lt._winmm_device_id("USB 2.0 Camera") == 0
+    assert lt._winmm_device_id("c-media") == 1
+    with pytest.raises(RuntimeError):
+        lt._winmm_device_id("Nonexistent Mic")
+
+
+def test_session_starts_on_speech_and_keeps_preroll(tmp_path: Path) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+    quiet = np.zeros(4800, dtype=np.float32)
+    loud = np.full(4800, 0.3, dtype=np.float32)  # ~ -10.5 dB peak
+
+    controller.on_tick(quiet)
+    controller.on_tick(quiet)
+    assert not controller.recording  # silence does not start a session
+
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording  # confirmed speech starts the session
+    assert ui.recordings and ui.recordings[-1][0] is True
+
+    controller.shutdown()
+    path = controller.recorder.path
+    assert path is not None
+    with wave.open(str(path), "rb") as wav_file:
+        frames = wav_file.getnframes()
+    # 2 quiet + SPEECH_START_CHUNKS loud chunks were buffered as pre-roll.
+    assert frames >= (2 + lt.SPEECH_START_CHUNKS) * 4800
+
+
+def test_session_idle_mode_sends_no_audio_to_streams(tmp_path: Path) -> None:
+    ui = UIStub()
+    user_audio: list[bytes] = []
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, user_audio, [])
+    controller.on_tick(np.zeros(4800, dtype=np.float32))
+    assert user_audio == []  # idle: the mic is not opened at all
+    assert not mic.started
+
+
+def test_session_auto_stops_after_idle_timeout(tmp_path: Path, monkeypatch) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(lt.time, "monotonic", clock.monotonic)
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = lt.RecordingController(
+        lt.CallRecorder(tmp_path, ui),
+        ui,
+        suppressor_factory=lt.PassthroughSuppressor,
+        mic_factory=lambda: mic,
+    )
+    loud = np.full(4800, 0.3, dtype=np.float32)
+    quiet = np.zeros(4800, dtype=np.float32)
+
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording
+
+    clock.now += 30
+    controller.on_tick(quiet)  # 30 s of silence: countdown, no stop yet
+    assert controller.recording
+    assert any("автостоп" in message for _, message in ui.statuses)
+
+    clock.now += lt.DEFAULT_IDLE_STOP_SECONDS + 1
+    controller.on_tick(quiet)  # over the limit: the session stops
+    assert not controller.recording
+    assert any("Автостоп" in message for _, message in ui.statuses)
+    assert any(active is False for active, _ in ui.recordings)
+
+
+def test_session_restarts_after_idle_stop_on_new_speech(
+    tmp_path: Path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(lt.time, "monotonic", clock.monotonic)
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = lt.RecordingController(
+        lt.CallRecorder(tmp_path, ui),
+        ui,
+        suppressor_factory=lt.PassthroughSuppressor,
+        mic_factory=lambda: mic,
+    )
+    loud = np.full(4800, 0.3, dtype=np.float32)
+    quiet = np.zeros(4800, dtype=np.float32)
+
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording
+    first_path = controller.recorder.path
+
+    clock.now += lt.DEFAULT_IDLE_STOP_SECONDS + 1
+    controller.on_tick(quiet)
+    assert not controller.recording  # idle stop
+
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording  # new speech -> new session
+    assert controller.recorder.path is not None
+    assert controller.recorder.path != first_path
+    controller.shutdown()
+
+
+def test_recording_controller_passes_mic_device(tmp_path: Path) -> None:
+    ui = UIStub()
+    made: list[str | None] = []
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+
+    def factory() -> _FakeMic:
+        made.append(controller.mic_device)
+        return mic
+
+    controller = lt.RecordingController(
+        lt.CallRecorder(tmp_path, ui),
+        ui,
+        suppressor_factory=lt.PassthroughSuppressor,
+        mic_factory=factory,
+        mic_device="USB 2.0 Camera",
+    )
+    controller.toggle_manual()
+    controller.on_tick(np.zeros(4800, dtype=np.float32))
+    assert made == ["USB 2.0 Camera"]
+
+
+# ---------------------------------------------------------------------------
+# StreamRunner: lazy start/stop of Deepgram streams
+# ---------------------------------------------------------------------------
+
+
+def test_stream_runner_start_stop_and_restart() -> None:
+    async def scenario() -> list[bool]:
+        starts: list[bool] = []
+
+        async def factory() -> None:
+            starts.append(True)
+            while True:
+                item = await runner.queue.get()
+                if item is None:  # EOF sentinel
+                    return
+
+        runner = lt.StreamRunner("test-stt", factory)
+        runner.queue.put_nowait(b"stale chunk")
+        runner.start()
+        runner.start()  # second call while running: no new task
+        await asyncio.sleep(0.05)
+        assert len(starts) == 1
+
+        runner.request_stop()
+        await runner.wait(timeout=2.0)
+        assert runner.task.done()
+        assert runner.queue.empty()  # stale chunk was dropped on start
+
+        runner.queue.put_nowait(b"stale 2")
+        runner.start()  # restart after completion
+        await asyncio.sleep(0.05)
+        assert len(starts) == 2
+        runner.request_stop()
+        await runner.wait(timeout=2.0)
+        return starts
+
+    assert asyncio.run(scenario()) == [True, True]
+
+
+def test_stream_runner_stop_without_start_is_noop() -> None:
+    async def scenario() -> None:
+        runner = lt.StreamRunner("idle-stt", lambda: None)
+        runner.request_stop()  # no task yet: must not raise
+        await runner.wait(timeout=0.1)
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Model lists fetched from provider APIs
+# ---------------------------------------------------------------------------
+
+
+def _models_transport(
+    openai_body: dict, openrouter_body: dict, deepgram_body: object
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == lt.OPENAI_MODELS_URL:
+            return httpx.Response(200, json=openai_body)
+        if url == lt.OPENROUTER_MODELS_URL:
+            return httpx.Response(200, json=openrouter_body)
+        if url == lt.DEEPGRAM_MODELS_URL:
+            return httpx.Response(200, json=deepgram_body)
+        raise AssertionError(f"unexpected url: {url}")
+
+    return httpx.MockTransport(handler)
+
+
+def test_fetch_openai_model_list_filters_non_chat_models() -> None:
+    transport = _models_transport(
+        {
+            "data": [
+                {"id": "gpt-6-luna"},
+                {"id": "gpt-6.1-terra"},
+                {"id": "whisper-1"},
+                {"id": "text-embedding-3-large"},
+                {"id": "gpt-4o-realtime"},
+                {"id": "dall-e-3"},
+            ]
+        },
+        {"data": []},
+        [],
+    )
+    with httpx.Client(transport=transport) as client:
+        models = lt.fetch_openai_model_list(client, "key")
+    # sorted(): "-" (0x2D) sorts before "." (0x2E)
+    assert models == ["gpt-6-luna", "gpt-6.1-terra"]
+
+
+def test_fetch_openrouter_model_list_filters_chat_models() -> None:
+    transport = _models_transport(
+        {"data": []},
+        {
+            "data": [
+                {
+                    "id": "openai/gpt-4o",
+                    "architecture": {"output_modalities": ["text"]},
+                    "endpoints": ["/api/v1/chat/completions"],
+                },
+                {
+                    "id": "openai/dall-e-3",
+                    "architecture": {"output_modalities": ["image"]},
+                    "endpoints": ["/api/v1/chat/completions"],
+                },
+                {
+                    "id": "audio/voice-model",
+                    "architecture": {"output_modalities": ["audio"]},
+                    "endpoints": ["/api/v1/chat/completions"],
+                },
+            ]
+        },
+        [],
+    )
+    with httpx.Client(transport=transport) as client:
+        models = lt.fetch_openrouter_model_list(client)
+    assert models == ["openai/gpt-4o"]
+
+
+def test_fetch_deepgram_model_list_keeps_streaming_stt() -> None:
+    transport = _models_transport(
+        {"data": []},
+        {"data": []},
+        [
+            {"name": "nova-3", "canonical_name": "nova-3", "streaming": True},
+            {"name": "batch-only", "canonical_name": "batch-only", "streaming": False},
+        ],
+    )
+    with httpx.Client(transport=transport) as client:
+        models = lt.fetch_deepgram_model_list(client, "dg-key")
+    assert models == ["nova-3"]
+
+
+def test_fetch_deepgram_model_list_sends_token_header() -> None:
+    seen_headers: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == lt.DEEPGRAM_MODELS_URL:
+            seen_headers.update({"auth": request.headers.get("authorization", "")})
+            return httpx.Response(200, json=[])
+        raise AssertionError("unexpected url")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        lt.fetch_deepgram_model_list(client, "secret-dg")
+    assert seen_headers["auth"] == "Token secret-dg"
+
+
+def test_fetch_model_lists_partial_success_reports_errors() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == lt.OPENAI_MODELS_URL:
+            return httpx.Response(401, json={"error": "bad key"})
+        if url == lt.OPENROUTER_MODELS_URL:
+            return httpx.Response(200, json={"data": []})
+        raise AssertionError(f"unexpected url: {url}")
+
+    settings = lt.Settings(openai_key="bad", deepgram_key="")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        updates, errors = lt.fetch_model_lists(settings, client)
+    assert list(updates) == ["openrouter"]  # openai failed, deepgram skipped
+    assert errors == ["OpenAI: HTTPStatusError"]
+
+
+def test_model_cache_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    cache_path = tmp_path / ".model_cache.json"
+    monkeypatch.setattr(lt, "MODEL_CACHE_PATH", cache_path)
+    assert lt.load_model_cache() == {}
+    lt.save_model_cache({"openai": ["gpt-6-luna"], "openrouter": ["openai/gpt-4o"]})
+    assert lt.load_model_cache() == {
+        "openai": ["gpt-6-luna"],
+        "openrouter": ["openai/gpt-4o"],
+    }
+
+
+def test_refresh_model_lists_saves_cache(tmp_path: Path, monkeypatch) -> None:
+    cache_path = tmp_path / ".model_cache.json"
+    monkeypatch.setattr(lt, "MODEL_CACHE_PATH", cache_path)
+
+    class _FakeClientCtx:
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+    monkeypatch.setattr(lt.httpx, "Client", lambda timeout=None: _FakeClientCtx())
+
+    def fake_fetch(
+        settings: lt.Settings, client: httpx.Client
+    ) -> tuple[dict[str, list[str]], list[str]]:
+        assert settings.openai_key == "k"
+        return ({"openai": ["gpt-6-luna"]}, [])
+
+    monkeypatch.setattr(lt, "fetch_model_lists", fake_fetch)
+    updates, errors = lt.refresh_model_lists(lt.Settings(openai_key="k"))
+    assert updates == {"openai": ["gpt-6-luna"]}
+    assert errors == []
+    assert lt.load_model_cache() == {"openai": ["gpt-6-luna"]}
+
+
+# ---------------------------------------------------------------------------
+# Guard: private call data must never be tracked by git
+# ---------------------------------------------------------------------------
+
+
+def test_private_call_data_is_not_tracked_by_git() -> None:
+    import subprocess as sp
+
+    try:
+        result = sp.run(
+            ["git", "ls-files"],
+            cwd=lt.PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+    except (OSError, sp.SubprocessError):
+        pytest.skip("git is not available in this environment")
+    tracked = [line for line in result.stdout.splitlines() if line]
+    forbidden = [
+        path
+        for path in tracked
+        if path.startswith(("recordings/", "transcripts/", "logs/"))
+        or path == ".env"
+        or path.endswith(".wav")
+    ]
+    assert not forbidden, f"private data tracked by git: {forbidden}"
+
+
+def test_resolve_recording_dir_cli_env_and_default(tmp_path: Path) -> None:
+    args = argparse.Namespace(recording_dir=None)
+    assert (
+        lt.resolve_recording_dir(args, lt.Settings())
+        == lt.default_data_dir() / "recordings"
+    )
+    settings = lt.Settings(recording_dir="call_records")
+    assert lt.resolve_recording_dir(args, settings) == lt.PROJECT_ROOT / "call_records"
+    cli_args = argparse.Namespace(recording_dir=tmp_path / "cli_rec")
+    assert lt.resolve_recording_dir(cli_args, lt.Settings()) == tmp_path / "cli_rec"
+
+
+def test_migrate_legacy_data_moves_files(tmp_path: Path) -> None:
+    old_root = tmp_path / "project"
+    new_root = tmp_path / "documents" / "call-translator"
+    for sub in ("recordings", "transcripts", "logs"):
+        (old_root / sub).mkdir(parents=True)
+        (old_root / sub / "call_2026-01-01_120000.wav").write_bytes(b"data")
+    (old_root / "empty").mkdir()
+    original_root = lt.PROJECT_ROOT
+    lt.PROJECT_ROOT = old_root
+    try:
+        lt.migrate_legacy_data(new_root)
+    finally:
+        lt.PROJECT_ROOT = original_root
+    assert (new_root / "recordings" / "call_2026-01-01_120000.wav").exists()
+    assert (new_root / "transcripts" / "call_2026-01-01_120000.wav").exists()
+    assert (new_root / "logs" / "call_2026-01-01_120000.wav").exists()
+    assert not (old_root / "recordings" / "call_2026-01-01_120000.wav").exists()
+    assert not (old_root / "recordings").exists()  # empty dir removed
+    assert (old_root / "empty").exists()  # unknown dirs are not touched
+
+
+def test_migrate_legacy_data_skips_existing(tmp_path: Path) -> None:
+    old_root = tmp_path / "project"
+    new_root = tmp_path / "documents" / "call-translator"
+    (old_root / "recordings").mkdir(parents=True)
+    (old_root / "recordings" / "call.wav").write_bytes(b"old")
+    (new_root / "recordings").mkdir(parents=True)
+    (new_root / "recordings" / "call.wav").write_bytes(b"new")
+    original_root = lt.PROJECT_ROOT
+    lt.PROJECT_ROOT = old_root
+    try:
+        lt.migrate_legacy_data(new_root)
+    finally:
+        lt.PROJECT_ROOT = original_root
+    assert (new_root / "recordings" / "call.wav").read_bytes() == b"new"
+    assert (old_root / "recordings" / "call.wav").exists()  # not overwritten

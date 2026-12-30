@@ -5,6 +5,7 @@
 *.pem
 *token*
 !**/*tokenize*
+.model_cache.json
 
 # --- Private data: voice recordings, logs and transcripts with call content ---
 recordings/
