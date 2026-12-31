@@ -6,10 +6,10 @@ import json
 import logging
 import threading
 import time
-import wave
 from datetime import datetime
 from pathlib import Path
 
+import av
 import httpx
 import live_translate as lt
 import numpy as np
@@ -1146,30 +1146,148 @@ def test_detect_active_phone_call_uses_history_fallback() -> None:
         name="Связь с телефоном", process_id=15524, children=[history, hangup]
     )
     auto = _FakeAuto([main])
-    info = lt.detect_active_phone_call(auto)
+    info = lt.detect_active_phone_call(auto, now=datetime(2026, 12, 29, 19, 30))
     assert info == lt.CallInfo(direction="outgoing", contact="Людмила Любимая")
+
+
+def _run_watcher_sequence(monkeypatch, sequence: list, expected: int) -> list:
+    stop = threading.Event()
+    events: list = []
+    watcher = lt.PhoneLinkWatcher(events.append, stop)
+    watcher.POLL_INTERVAL_S = 0.02
+    iterator = iter(sequence)
+
+    def fake_detect(_auto, **_kwargs):
+        return next(iterator, None)
+
+    monkeypatch.setattr(lt, "detect_active_phone_call", fake_detect)
+    watcher.start()
+    deadline = time.monotonic() + 8
+    while len(events) < expected and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    watcher.join(timeout=2)
+    assert not watcher._thread.is_alive()
+    return events
 
 
 def test_phone_link_watcher_emits_call_and_end(monkeypatch) -> None:
     # Note: uiautomation cannot be imported in the pytest main thread here
     # (soundcard initializes COM as MTA first); the watcher imports it in its
     # own background thread, where COM initialization succeeds.
-    stop = threading.Event()
-    events: list = []
-    watcher = lt.PhoneLinkWatcher(events.append, stop)
-    watcher.POLL_INTERVAL_S = 0.02
     info = lt.CallInfo(direction="incoming", contact="Людмила")
-    sequence = iter([info, info, None, None])
-
-    monkeypatch.setattr(lt, "detect_active_phone_call", lambda _auto: next(sequence))
-    watcher.start()
-    deadline = time.monotonic() + 8
-    while len(events) < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
-    stop.set()
-    watcher.join(timeout=2)
-    assert not watcher._thread.is_alive()
+    events = _run_watcher_sequence(monkeypatch, [info, info, None, None], 2)
     assert events == [info, None]
+
+
+def test_phone_link_watcher_debounces_single_empty_poll(monkeypatch) -> None:
+    info = lt.CallInfo(direction="outgoing", contact="Мама")
+    # A single failed/empty UIA poll must not end the call; two do.
+    events = _run_watcher_sequence(
+        monkeypatch, [info, None, info, None, None], expected=2
+    )
+    assert events == [info, None]
+
+
+def test_phone_link_watcher_merges_late_call_details(monkeypatch) -> None:
+    first = lt.CallInfo(direction="outgoing", contact=None)
+    detailed = lt.CallInfo(direction=None, contact="Людмила")
+    merged = lt.CallInfo(direction="outgoing", contact="Людмила")
+    events = _run_watcher_sequence(
+        monkeypatch, [first, detailed, merged, None, None], expected=3
+    )
+    assert events == [first, merged, None]
+
+
+def test_detect_active_phone_call_walks_deep_wide_tree() -> None:
+    # Production Phone Link trees have ~1000 controls and depth 12+; the
+    # previous depth 10 / 600 controls limits cut off the active-call view.
+    leaf = _FakeControl(name="Завершить вызов", automation_id="EndCallButton")
+    filler = [_FakeControl(name=f"filler {i}") for i in range(60)]
+    node = _FakeControl(name="level 0", children=filler + [leaf])
+    for level in range(1, 13):
+        fillers = [_FakeControl(name=f"filler {level}-{i}") for i in range(60)]
+        node = _FakeControl(name=f"level {level}", children=fillers + [node])
+    main = _FakeControl(name="Связь с телефоном", process_id=15524, children=[node])
+    assert lt.detect_active_phone_call(_FakeAuto([main])) is not None
+
+
+def test_detect_active_phone_call_skips_stale_history_entry() -> None:
+    item = _FakeControl(
+        name="Людмила Любимая, Исходящий, "
+        "\u200e29\u200e.\u200e12\u200e.\u200e2026 в \u200e19\u200e:\u200e08",
+        control_type="ListItemControl",
+    )
+    history = _FakeControl(
+        automation_id="CallHistory",
+        name="Недавние вызовы",
+        children=[_FakeControl(children=[item])],
+    )
+    marker = _FakeControl(name="", automation_id="CallingViewMainGrid")
+    main = _FakeControl(
+        name="Связь с телефоном",
+        process_id=15524,
+        children=[history, marker],
+    )
+    auto = _FakeAuto([main])
+    fresh = lt.detect_active_phone_call(auto, now=datetime(2026, 12, 29, 19, 30))
+    assert fresh == lt.CallInfo(direction="outgoing", contact="Людмила Любимая")
+    stale = lt.detect_active_phone_call(auto, now=datetime(2026, 12, 30, 14, 0))
+    assert stale == lt.CallInfo()
+
+
+def test_detect_active_phone_call_prefers_explicit_contact_cue() -> None:
+    contact = _FakeControl(name="Людмила", automation_id="CallerName")
+    marker = _FakeControl(name="", automation_id="CallingViewMainGrid")
+    title = _FakeControl(name="Вызов", automation_id="CallingScreen")
+    main = _FakeControl(
+        name="Связь с телефоном",
+        process_id=15524,
+        children=[contact, marker, title],
+    )
+    diagnostics: dict = {}
+    info = lt.detect_active_phone_call(_FakeAuto([main]), diagnostics=diagnostics)
+    assert info == lt.CallInfo(contact="Людмила")
+    assert diagnostics["marker"] == "id:callingviewmaingrid"
+    assert diagnostics["controls"] >= 4
+
+
+def test_history_date_parsing_and_freshness() -> None:
+    name = (
+        "Людмила Любимая, Исходящий, "
+        "\u200e29\u200e.\u200e12\u200e.\u200e2026 в \u200e19\u200e:\u200e08"
+    )
+    assert lt.parse_history_datetime(name) == datetime(2026, 12, 29, 19, 8)
+    assert lt.parse_history_datetime("Мама, Входящий, вчера") is None
+    assert lt.history_entry_is_fresh(name, datetime(2026, 12, 29, 19, 30))
+    assert not lt.history_entry_is_fresh(name, datetime(2026, 12, 30, 14, 0))
+    assert lt.history_entry_is_fresh("без даты", datetime(2026, 12, 30, 14, 0))
+
+
+def test_parse_call_filename_roundtrip() -> None:
+    started, info = lt.parse_call_filename(
+        Path("call_2026-12-29_190800_исходящий_Людмила_Любимая.mp3")
+    )
+    assert started == datetime(2026, 12, 29, 19, 8)
+    assert info == lt.CallInfo(direction="outgoing", contact="Людмила Любимая")
+    started, info = lt.parse_call_filename(
+        Path("call_2026-12-29_190800_входящий_Мама_2.md")
+    )
+    assert info == lt.CallInfo(direction="incoming", contact="Мама")
+    started, info = lt.parse_call_filename(Path("call_2026-12-29_190800.mp3"))
+    assert info == lt.CallInfo()
+    assert lt.parse_call_filename(Path("call_test.wav")) is None
+    assert lt.parse_call_filename(Path("call_2026-13-40_190800.mp3")) is None
+
+
+def test_merge_call_info_fills_missing_fields() -> None:
+    old = lt.CallInfo(direction="outgoing", contact=None)
+    new = lt.CallInfo(direction=None, contact="Людмила")
+    assert lt.merge_call_info(old, new) == lt.CallInfo(
+        direction="outgoing", contact="Людмила"
+    )
+    assert lt.merge_call_info(old, None) is None
+    assert lt.merge_call_info(None, new) == new
 
 
 # ---------------------------------------------------------------------------
@@ -1216,13 +1334,29 @@ def test_echo_suppressor_attenuates_synthetic_echo() -> None:
     assert after < before - 6
 
 
-def test_call_recorder_writes_stereo_wav(tmp_path: Path) -> None:
+def _decode_mp3(path: Path) -> tuple[np.ndarray, int, int]:
+    """Decode an MP3 file into a float32 [channels, samples] array."""
+    chunks: list[np.ndarray] = []
+    rate = 0
+    channels = 0
+    with av.open(str(path)) as container:
+        stream = container.streams.audio[0]
+        rate = stream.rate
+        channels = stream.channels
+        for frame in container.decode(stream):
+            chunks.append(frame.to_ndarray())
+    assert chunks, f"no audio frames decoded from {path}"
+    return np.concatenate(chunks, axis=1), rate, channels
+
+
+def test_call_recorder_writes_stereo_mp3(tmp_path: Path) -> None:
     recorder = lt.CallRecorder(tmp_path, UIStub())
     path = recorder.start(
         lt.CallInfo(direction="incoming", contact="Людмила"),
         datetime(2026, 12, 29, 18, 0, 0),
     )
     assert path is not None
+    assert path.suffix == ".mp3"
     assert recorder.active
     assert "входящий" in path.name
     assert "Людмила" in path.name
@@ -1230,14 +1364,31 @@ def test_call_recorder_writes_stereo_wav(tmp_path: Path) -> None:
     stopped = recorder.stop()
     assert stopped == path
     assert not recorder.active
-    with wave.open(str(path), "rb") as wav_file:
-        assert wav_file.getnchannels() == 2
-        assert wav_file.getframerate() == lt.SRC_RATE
-        frames = wav_file.getnframes()
-        assert frames == 4800
-        data = np.frombuffer(wav_file.readframes(frames), dtype="<i2").reshape(-1, 2)
-    assert data[0, 0] == 8192  # round(0.25 * 32767)
-    assert data[0, 1] == -8192
+    data, rate, channels = _decode_mp3(path)
+    assert channels == 2
+    assert rate == lt.SRC_RATE
+    assert abs(data.shape[1] - 4800) <= 64
+    # Lossy MP3: check sign, channel separation and approximate level.
+    mid = data[:, 200:3000]
+    assert mid[0].mean() > 0.15
+    assert mid[1].mean() < -0.15
+    assert np.corrcoef(mid[0], mid[1])[0, 1] < -0.95
+
+
+def test_call_recorder_renames_file_when_info_arrives_mid_call(tmp_path: Path) -> None:
+    recorder = lt.CallRecorder(tmp_path, UIStub())
+    started = datetime(2026, 12, 29, 18, 0, 0)
+    path = recorder.start(None, started)
+    assert path is not None
+    assert path.name == "call_2026-12-29_180000.mp3"
+    recorder.write(np.zeros(4800, dtype=np.float32), np.zeros(4800, dtype=np.float32))
+    recorder.update_info(lt.CallInfo(direction="outgoing", contact="Мама"))
+    stopped = recorder.stop()
+    assert stopped is not None
+    assert stopped != path
+    assert not path.exists()
+    assert stopped.name == "call_2026-12-29_180000_исходящий_Мама.mp3"
+    assert stopped.exists()
 
 
 def test_call_recorder_avoids_overwriting_existing_file(tmp_path: Path) -> None:
@@ -1246,6 +1397,7 @@ def test_call_recorder_avoids_overwriting_existing_file(tmp_path: Path) -> None:
     second = lt.CallRecorder(tmp_path, UIStub()).start(None, started)
     assert first is not None and second is not None
     assert first != second
+    assert first.suffix == second.suffix == ".mp3"
     assert first.exists()
     assert second.exists()
 
@@ -1376,6 +1528,136 @@ def test_recording_controller_shutdown_stops_active_recording(tmp_path: Path) ->
     assert any(active is False for active, _ in ui.recordings)
 
 
+def test_recording_controller_manual_stop_ends_vad_session(tmp_path: Path) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+    loud = np.full(4800, 0.3, dtype=np.float32)
+    quiet = np.zeros(4800, dtype=np.float32)
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording
+    controller.toggle_manual()  # user stops the VAD-started recording
+    controller.on_tick(quiet)
+    assert not controller.recording
+    assert any(active is False for active, _ in ui.recordings)
+
+
+def test_recording_controller_vad_rearms_after_quiet(
+    tmp_path: Path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(lt.time, "monotonic", clock.monotonic)
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+    loud = np.full(4800, 0.3, dtype=np.float32)
+    quiet = np.zeros(4800, dtype=np.float32)
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording
+    controller.toggle_manual()
+    controller.on_tick(quiet)
+    assert not controller.recording
+
+    # Loud audio right after stopping must not restart VAD.
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert not controller.recording
+
+    controller.on_tick(quiet)  # starts the quiet window
+    clock.now += lt.VAD_REARM_SECONDS - 0.5
+    controller.on_tick(quiet)
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert not controller.recording  # still blocked; loud resets the quiet timer
+
+    controller.on_tick(quiet)  # starts a new quiet window
+    clock.now += lt.VAD_REARM_SECONDS + 0.5
+    controller.on_tick(quiet)  # re-arms VAD
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording
+    controller.shutdown()
+
+
+def test_recording_controller_clear_auto_call_stops_vad_session(
+    tmp_path: Path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(lt.time, "monotonic", clock.monotonic)
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+    loud = np.full(4800, 0.3, dtype=np.float32)
+    quiet = np.zeros(4800, dtype=np.float32)
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    controller.set_auto_call(lt.CallInfo(direction="incoming", contact="Людмила"))
+    controller.on_tick(loud)
+    assert controller.recording
+    controller.clear_auto_call()
+    controller.on_tick(quiet)
+    assert not controller.recording
+    # The old call audio must not immediately start a new session.
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert not controller.recording
+    controller.shutdown()
+
+
+def test_recording_controller_pause_stops_session_and_resume_restarts(
+    tmp_path: Path,
+) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+    loud = np.full(4800, 0.3, dtype=np.float32)
+    quiet = np.zeros(4800, dtype=np.float32)
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording
+    first_path = controller.recorder.path
+    controller.on_capture_paused()
+    assert not controller.recording
+    assert controller.recorder.path is not None
+    assert controller.recorder.path.exists()
+    assert any(active is False for active, _ in ui.recordings)
+
+    # After resume (no audio yet) nothing is recording; new speech starts a
+    # fresh session.
+    assert not controller.recording
+    for _ in range(lt.SPEECH_START_CHUNKS):
+        controller.on_tick(loud)
+    assert controller.recording
+    assert controller.recorder.path != first_path
+    controller.on_tick(quiet)
+    controller.shutdown()
+
+
+def test_recording_controller_set_auto_call_details_updates_recorder(
+    tmp_path: Path,
+) -> None:
+    ui = UIStub()
+    mic = _FakeMic(chunk=np.zeros(4800, dtype=np.float32))
+    controller = _make_controller(tmp_path, ui, mic, [], [])
+    controller.set_auto_call(lt.CallInfo(direction="outgoing"))
+    controller.on_tick(np.zeros(4800))
+    assert controller.recording
+    controller.set_auto_call(lt.CallInfo(contact="Людмила"))
+    assert controller.recorder.info == lt.CallInfo(
+        direction="outgoing", contact="Людмила"
+    )
+    controller.clear_auto_call()
+    controller.on_tick(np.zeros(4800))
+    assert not controller.recording
+    path = controller.recorder.path
+    assert path is not None
+    assert "исходящий" in path.name
+    assert "Людмила" in path.name
+    assert path.exists()
+
+
 # ---------------------------------------------------------------------------
 # User speech in transcripts and user-side Deepgram stream
 # ---------------------------------------------------------------------------
@@ -1408,6 +1690,59 @@ def test_transcript_writer_start_new_call_creates_fresh_file(tmp_path: Path) -> 
     assert writer.path != first_path
     assert "исходящий" in writer.path.name
     assert "Мама" in writer.path.name
+
+
+def test_transcript_writer_update_call_info_renames_and_keeps_body(
+    tmp_path: Path,
+) -> None:
+    writer = lt.TranscriptWriter(tmp_path, lt.Settings(), UIStub())
+    writer.write_pair("Hello", "Привет")
+    old_path = writer.path
+    assert old_path is not None
+    writer.update_call_info(lt.CallInfo(direction="incoming", contact="Людмила"))
+    new_path = writer.path
+    assert new_path is not None
+    assert new_path != old_path
+    assert not old_path.exists()
+    assert "входящий" in new_path.name
+    assert "Людмила" in new_path.name
+    content = new_path.read_text(encoding="utf-8")
+    assert "- Направление: Входящий" in content
+    assert "- Контакт: Людмила" in content
+    assert "Привет" in content
+    assert "EN: Hello" in content
+    writer.write_pair("Bye", "Пока")
+    assert "Пока" in new_path.read_text(encoding="utf-8")
+
+
+def test_transcript_writer_late_translation_goes_to_original_call(
+    tmp_path: Path,
+) -> None:
+    writer = lt.TranscriptWriter(tmp_path, lt.Settings(), UIStub())
+    writer.write_pair("Hello", "Привет")
+    first_path = writer.path
+    assert first_path is not None
+    # The call ends and a new call starts before a late translation arrives.
+    writer.start_new_call(lt.CallInfo(direction="outgoing", contact="Мама"))
+    assert writer.path is None
+    writer.write_pair("Late line", "Поздняя строка", path=first_path)
+    assert writer.path is None  # no stray transcript for the new call
+    assert "Поздняя строка" in first_path.read_text(encoding="utf-8")
+
+
+def test_transcript_writer_late_translation_follows_rename(tmp_path: Path) -> None:
+    writer = lt.TranscriptWriter(tmp_path, lt.Settings(), UIStub())
+    writer.write_pair("Hello", "Привет")
+    old_path = writer.path
+    assert old_path is not None
+    writer.write_pair("Bye", "Пока")
+    # Rename happens after the segment was queued with the old path.
+    writer.update_call_info(lt.CallInfo(direction="incoming", contact="Людмила"))
+    renamed = writer.path
+    assert renamed is not None
+    writer.write_pair("Thanks", "Спасибо", path=old_path)
+    assert not old_path.exists()
+    assert "Спасибо" in renamed.read_text(encoding="utf-8")
 
 
 def test_deepgram_user_side_params_and_messages() -> None:
@@ -1517,10 +1852,11 @@ def test_session_starts_on_speech_and_keeps_preroll(tmp_path: Path) -> None:
     controller.shutdown()
     path = controller.recorder.path
     assert path is not None
-    with wave.open(str(path), "rb") as wav_file:
-        frames = wav_file.getnframes()
+    assert path.suffix == ".mp3"
+    data, _rate, _channels = _decode_mp3(path)
     # 2 quiet + SPEECH_START_CHUNKS loud chunks were buffered as pre-roll.
-    assert frames >= (2 + lt.SPEECH_START_CHUNKS) * 4800
+    expected = (2 + lt.SPEECH_START_CHUNKS) * 4800
+    assert data.shape[1] >= expected - 128
 
 
 def test_session_idle_mode_sends_no_audio_to_streams(tmp_path: Path) -> None:
@@ -1822,6 +2158,85 @@ def test_refresh_model_lists_saves_cache(tmp_path: Path, monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# UI helpers: transcript parsing, call list, themes
+# ---------------------------------------------------------------------------
+
+_SAMPLE_TRANSCRIPT = """# Транскрипция звонка
+
+- Начало разговора: 30.12.2026 14:11:25
+- Направление: Входящий
+- Контакт: Людмила Любимая
+- Распознавание: Deepgram nova-3
+- Перевод: OpenAI (gpt-6-luna)
+
+- **14:12:01** Привет, как дела?
+  - EN: Hello, how are you?
+- **14:12:10** Здравствуйте, я вас слушаю
+- **14:12:20** Вы: Добрый день, это Алекс
+"""
+
+
+def test_parse_transcript_text_reads_header_and_messages() -> None:
+    parsed = lt.parse_transcript_text(_SAMPLE_TRANSCRIPT)
+    assert parsed.started_at == datetime(2026, 12, 30, 14, 11, 25)
+    assert parsed.info == lt.CallInfo(direction="incoming", contact="Людмила Любимая")
+    assert [message.role for message in parsed.messages] == [
+        "caller",
+        "caller",
+        "user",
+    ]
+    assert parsed.messages[0].text == "Привет, как дела?"
+    assert parsed.messages[0].original == "Hello, how are you?"
+    assert parsed.messages[0].time == "14:12:01"
+    assert parsed.messages[1].text == "Здравствуйте, я вас слушаю"
+    assert parsed.messages[1].original is None
+    assert parsed.messages[2].text == "Добрый день, это Алекс"
+
+
+def test_list_call_summaries_merges_transcripts_and_recordings(
+    tmp_path: Path,
+) -> None:
+    transcripts = tmp_path / "transcripts"
+    recordings = tmp_path / "recordings"
+    transcripts.mkdir()
+    recordings.mkdir()
+    (transcripts / "call_2026-12-30_141125_входящий_Людмила.md").write_text(
+        _SAMPLE_TRANSCRIPT, encoding="utf-8"
+    )
+    (recordings / "call_2026-12-30_141115_входящий_Людмила.mp3").write_bytes(b"fake")
+    (recordings / "call_2026-12-29_180000.mp3").write_bytes(b"fake")
+    (recordings / "call_test.wav").write_bytes(b"fake")
+    calls = lt.list_call_summaries(transcripts, recordings)
+    assert len(calls) == 2
+    newest = calls[0]
+    assert newest.title == "Людмила Любимая"
+    assert newest.info == lt.CallInfo(direction="incoming", contact="Людмила Любимая")
+    assert newest.started_at == datetime(2026, 12, 30, 14, 11, 25)
+    assert newest.transcript_path is not None
+    assert newest.recording_path is not None
+    assert newest.recording_path.name == "call_2026-12-30_141115_входящий_Людмила.mp3"
+    assert newest.message_count == 3
+    assert newest.preview == "Вы: Добрый день, это Алекс"
+    oldest = calls[1]
+    assert oldest.transcript_path is None
+    assert oldest.recording_path is not None
+    assert oldest.recording_path.name == "call_2026-12-29_180000.mp3"
+    assert oldest.preview == "Аудиозапись (MP3)"
+    assert oldest.title == "Неизвестный контакт"
+
+
+def test_theme_palettes_have_matching_keys_and_toggle() -> None:
+    dark = lt.theme_palette("dark")
+    light = lt.theme_palette("light")
+    assert set(dark) == set(light)
+    assert dark["bg"] != light["bg"]
+    assert lt.toggle_theme("dark") == "light"
+    assert lt.toggle_theme("light") == "dark"
+    assert lt.theme_palette("unknown") == dark
+    assert lt.theme_palette("dark") is not lt.theme_palette("dark")
+
+
 def test_private_call_data_is_not_tracked_by_git() -> None:
     import subprocess as sp
 
@@ -1842,7 +2257,7 @@ def test_private_call_data_is_not_tracked_by_git() -> None:
         for path in tracked
         if path.startswith(("recordings/", "transcripts/", "logs/"))
         or path == ".env"
-        or path.endswith(".wav")
+        or path.endswith((".wav", ".mp3"))
     ]
     assert not forbidden, f"private data tracked by git: {forbidden}"
 
