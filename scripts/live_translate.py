@@ -48,12 +48,16 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar
 
 import httpx
 import numpy as np
 import soundcard as sc
 import websockets
+
+try:
+    import av
+except ImportError:  # pragma: no cover - av is a declared project dependency
+    av = None
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOGO_GLOB = PROJECT_ROOT / "assets" / "logo.*"
@@ -104,6 +108,10 @@ SPEECH_START_CHUNKS = 3  # consecutive loud chunks (~300 ms) confirm a session
 SPEECH_ACTIVE_DB = -60.0  # peak dB keeping an active session alive
 PREROLL_SECONDS = 2.0  # loopback audio kept before the session starts
 DEFAULT_IDLE_STOP_SECONDS = 120.0  # stop the session after this much silence
+VAD_REARM_SECONDS = 3.0  # quiet time needed to re-arm VAD after a manual stop
+RECORDING_SUFFIX = ".mp3"
+RECORDING_BITRATE = 128_000
+HISTORY_FRESH_SECONDS = 6 * 60 * 60  # older history entry is not used as contact
 
 SYSTEM_PROMPT = (
     "You are a live interpreter for a phone call. The caller speaks English; "
@@ -435,6 +443,63 @@ def build_call_stem(started_at: datetime, info: CallInfo | None = None) -> str:
     return "_".join(parts)
 
 
+def unique_call_path(
+    directory: Path, started_at: datetime, info: CallInfo | None, suffix: str
+) -> Path:
+    """Return a free path for a call file, adding a counter on collisions."""
+    stem = build_call_stem(started_at, info)
+    path = directory / f"{stem}{suffix}"
+    counter = 2
+    while path.exists():
+        path = directory / f"{stem}_{counter}{suffix}"
+        counter += 1
+    return path
+
+
+def merge_call_info(old: CallInfo | None, new: CallInfo | None) -> CallInfo | None:
+    """Fill missing fields of a new call snapshot from an earlier one."""
+    if new is None:
+        return None
+    if old is None:
+        return new
+    return CallInfo(
+        direction=new.direction or old.direction,
+        contact=new.contact or old.contact,
+    )
+
+
+_CALL_STEM_RE = re.compile(r"^call_(\d{4})-(\d{2})-(\d{2})_(\d{6})(?:_(.*))?$")
+_DIRECTION_BY_LABEL = {label: code for code, label in DIRECTION_LABELS.items()}
+
+
+def parse_call_filename(path: Path) -> tuple[datetime, CallInfo] | None:
+    """Extract start time, direction and contact from a call file name.
+
+    Inverse of build_call_stem(); returns None for unrelated files such as
+    call_test.wav or files whose date part is not valid.
+    """
+    match = _CALL_STEM_RE.match(Path(path).stem)
+    if match is None:
+        return None
+    try:
+        started = datetime.strptime(
+            f"{match.group(1)}-{match.group(2)}-{match.group(3)} {match.group(4)}",
+            "%Y-%m-%d %H%M%S",
+        )
+    except ValueError:
+        return None
+    suffix = match.group(5) or ""
+    direction: str | None = None
+    contact: str | None = None
+    if suffix:
+        first, _, rest = suffix.partition("_")
+        direction = _DIRECTION_BY_LABEL.get(first.lower())
+        contact = (rest if direction is not None else suffix) or None
+        if contact:
+            contact = re.sub(r"_\d+$", "", contact).replace("_", " ") or None
+    return started, CallInfo(direction=direction, contact=contact)
+
+
 def resolve_directory(cli_value: Path | None, env_value: str, default: Path) -> Path:
     """Resolve a data directory: CLI > .env > project default."""
     if cli_value is not None:
@@ -709,22 +774,295 @@ class ConsoleUI:
         pass
 
 
-class TkUI:
-    """Modern dark always-on-top window: logo, status bar, level meter, controls."""
+# ---------------------------------------------------------------------------
+# Call history parsing and theme helpers for the WhatsApp-style UI
+# ---------------------------------------------------------------------------
 
-    BG = "#0b0d12"
-    CARD = "#151a26"
-    ACCENT = "#4f8cff"
-    TEXT = "#e8eaf0"
-    MUTED = "#8a92a6"
-    MUTED2 = "#565b66"
-    PEND = "#3a4152"
-    KIND_COLORS: ClassVar[dict[str, str]] = {
-        "info": "#8a8f98",
+CALL_MATCH_WINDOW_SECONDS = 15 * 60
+
+THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#0b141a",
+        "sidebar": "#111b21",
+        "header": "#202c33",
+        "card": "#202c33",
+        "bubble_out": "#005c4b",
+        "text": "#e9edef",
+        "muted": "#8696a0",
+        "muted2": "#667781",
+        "accent": "#00a884",
+        "accent_text": "#ffffff",
+        "border": "#2a3942",
+        "hover": "#202c33",
+        "selected": "#2a3942",
+        "button": "#2a3942",
+        "button_active": "#374248",
+        "input": "#2a3942",
+        "pending": "#8696a0",
+        "info": "#8696a0",
         "ok": "#22c55e",
         "warn": "#f59e0b",
         "error": "#f87171",
+        "scroll": "#374248",
+    },
+    "light": {
+        "bg": "#efeae2",
+        "sidebar": "#ffffff",
+        "header": "#f0f2f5",
+        "card": "#ffffff",
+        "bubble_out": "#d9fdd3",
+        "text": "#111b21",
+        "muted": "#667781",
+        "muted2": "#8696a0",
+        "accent": "#00a884",
+        "accent_text": "#ffffff",
+        "border": "#e9edef",
+        "hover": "#f5f6f6",
+        "selected": "#e9edef",
+        "button": "#f0f2f5",
+        "button_active": "#e9edef",
+        "input": "#ffffff",
+        "pending": "#8696a0",
+        "info": "#667781",
+        "ok": "#16a34a",
+        "warn": "#d97706",
+        "error": "#dc2626",
+        "scroll": "#c4cdd4",
+    },
+}
+
+
+def theme_palette(name: str) -> dict[str, str]:
+    """Return a copy of the palette for a theme name (dark by default)."""
+    return dict(THEMES.get(name, THEMES["dark"]))
+
+
+def toggle_theme(name: str) -> str:
+    """Switch between the dark and light themes."""
+    return "light" if name == "dark" else "dark"
+
+
+@dataclass
+class TranscriptMessage:
+    """One message parsed from a saved Markdown call transcript."""
+
+    role: str  # "caller" or "user"
+    time: str
+    text: str  # Russian translation for the caller, speech for the user
+    original: str | None = None  # English original for caller lines
+
+
+@dataclass
+class ParsedTranscript:
+    """Header fields and messages parsed from a transcript file."""
+
+    started_at: datetime | None = None
+    info: CallInfo = field(default_factory=CallInfo)
+    messages: list[TranscriptMessage] = field(default_factory=list)
+
+
+@dataclass
+class CallSummary:
+    """Sidebar entry representing one saved or recorded call."""
+
+    started_at: datetime
+    info: CallInfo = field(default_factory=CallInfo)
+    transcript_path: Path | None = None
+    recording_path: Path | None = None
+    preview: str = ""
+    message_count: int = 0
+    messages: list[TranscriptMessage] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        path = self.transcript_path or self.recording_path
+        if path is not None:
+            return path.stem
+        return f"call_{self.started_at:%Y-%m-%d_%H%M%S}"
+
+    @property
+    def title(self) -> str:
+        return self.info.contact or "Неизвестный контакт"
+
+
+_TRANSCRIPT_HEADER_RE = re.compile(
+    r"^- (Начало разговора|Направление|Контакт):\s*(.*?)\s*$"
+)
+_TRANSCRIPT_LINE_RE = re.compile(r"^- \*\*(\d{2}:\d{2}:\d{2})\*\*\s*(.*)$")
+_TRANSCRIPT_EN_RE = re.compile(r"^\s+- EN:\s*(.*)$")
+_HEADER_DIRECTION_CODES = {
+    label.lower(): code for code, label in DIRECTION_HEADER_LABELS.items()
+}
+
+
+def parse_transcript_text(text: str) -> ParsedTranscript:
+    """Parse the Markdown format written by TranscriptWriter."""
+    parsed = ParsedTranscript()
+    last_caller: TranscriptMessage | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r\n")
+        header = _TRANSCRIPT_HEADER_RE.match(line)
+        if header:
+            key, value = header.group(1), header.group(2)
+            if key == "Начало разговора":
+                try:
+                    parsed.started_at = datetime.strptime(value, "%d.%m.%Y %H:%M:%S")
+                except ValueError:
+                    parsed.started_at = None
+            elif key == "Направление":
+                parsed.info.direction = _HEADER_DIRECTION_CODES.get(value.lower())
+            elif key == "Контакт":
+                parsed.info.contact = value or None
+            continue
+        en_line = _TRANSCRIPT_EN_RE.match(line)
+        if en_line:
+            if last_caller is not None:
+                last_caller.original = en_line.group(1).strip()
+            continue
+        entry = _TRANSCRIPT_LINE_RE.match(line)
+        if entry:
+            stamp, message = entry.group(1), entry.group(2).strip()
+            if message.startswith("Вы:"):
+                user_text = message[len("Вы:") :].strip()
+                parsed.messages.append(
+                    TranscriptMessage(role="user", time=stamp, text=user_text)
+                )
+                last_caller = None
+            else:
+                last_caller = TranscriptMessage(role="caller", time=stamp, text=message)
+                parsed.messages.append(last_caller)
+            continue
+    return parsed
+
+
+def parse_transcript_file(path: Path) -> ParsedTranscript:
+    """Read and parse a transcript Markdown file (empty result on error)."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        log.debug("ui: cannot read transcript %s", path, exc_info=True)
+        return ParsedTranscript()
+    return parse_transcript_text(text)
+
+
+def _contacts_compatible(first: str | None, second: str | None) -> bool:
+    """Allow matching a short call-list name with a full contact name."""
+    if not first or not second:
+        return True
+    a, b = first.casefold(), second.casefold()
+    return a == b or a.startswith(b) or b.startswith(a)
+
+
+def _summary_preview(messages: list[TranscriptMessage]) -> tuple[str, int]:
+    """Build a short last-message preview for the sidebar and message count."""
+    if not messages:
+        return "", 0
+    last = messages[-1]
+    prefix = "Вы: " if last.role == "user" else ""
+    text = " ".join((prefix + last.text).split())
+    if len(text) > 80:
+        text = text[:79].rstrip() + "…"
+    return text, len(messages)
+
+
+def list_call_summaries(
+    transcript_dir: Path,
+    recording_dir: Path | None = None,
+    *,
+    limit: int = 200,
+) -> list[CallSummary]:
+    """Build the call list for the sidebar from transcripts and recordings."""
+    transcript_dir = Path(transcript_dir)
+    recording_dir = (
+        Path(recording_dir)
+        if recording_dir is not None
+        else transcript_dir.parent / "recordings"
+    )
+    transcripts: list[CallSummary] = []
+    if transcript_dir.is_dir():
+        for path in sorted(transcript_dir.glob("*.md")):
+            parsed_name = parse_call_filename(path)
+            if parsed_name is None:
+                continue
+            started, name_info = parsed_name
+            parsed = parse_transcript_file(path)
+            if parsed.started_at is not None:
+                started = parsed.started_at
+            info = merge_call_info(name_info, parsed.info) or CallInfo()
+            preview, count = _summary_preview(parsed.messages)
+            transcripts.append(
+                CallSummary(
+                    started_at=started,
+                    info=info,
+                    transcript_path=path,
+                    preview=preview,
+                    message_count=count,
+                    messages=parsed.messages,
+                )
+            )
+    recordings: list[tuple[Path, datetime, CallInfo, str]] = []
+    if recording_dir.is_dir():
+        paths = sorted(recording_dir.glob("*.mp3")) + sorted(
+            recording_dir.glob("*.wav")
+        )
+        for path in paths:
+            parsed_name = parse_call_filename(path)
+            if parsed_name is None:
+                continue
+            started, info = parsed_name
+            recordings.append((path, started, info, path.suffix.lower()))
+    by_stem = {
+        summary.transcript_path.stem: summary
+        for summary in transcripts
+        if summary.transcript_path is not None
     }
+    unmatched: list[tuple[Path, datetime, CallInfo, str]] = []
+    for rec_path, rec_started, rec_info, suffix in recordings:
+        matched = by_stem.get(rec_path.stem)
+        if matched is not None and matched.recording_path is None:
+            matched.recording_path = rec_path
+            # Transcript header metadata wins over the file-name shorthand.
+            matched.info = merge_call_info(rec_info, matched.info) or matched.info
+        else:
+            unmatched.append((rec_path, rec_started, rec_info, suffix))
+    for rec_path, rec_started, rec_info, suffix in unmatched:
+        best: CallSummary | None = None
+        best_delta = float("inf")
+        for summary in transcripts:
+            if summary.recording_path is not None:
+                continue
+            delta = abs((summary.started_at - rec_started).total_seconds())
+            if delta > CALL_MATCH_WINDOW_SECONDS:
+                continue
+            if not _contacts_compatible(summary.info.contact, rec_info.contact):
+                continue
+            if (
+                summary.info.direction
+                and rec_info.direction
+                and summary.info.direction != rec_info.direction
+            ):
+                continue
+            if delta < best_delta:
+                best, best_delta = summary, delta
+        if best is not None:
+            best.recording_path = rec_path
+            best.info = merge_call_info(rec_info, best.info) or best.info
+        else:
+            kind = "MP3" if suffix == ".mp3" else "WAV"
+            transcripts.append(
+                CallSummary(
+                    started_at=rec_started,
+                    info=rec_info,
+                    recording_path=rec_path,
+                    preview=f"Аудиозапись ({kind})",
+                )
+            )
+    transcripts.sort(key=lambda item: item.started_at, reverse=True)
+    return transcripts[:limit]
+
+
+class TkUI:
+    """WhatsApp-style always-on-top window: call list, chat area, themes."""
 
     def __init__(
         self,
@@ -734,6 +1072,7 @@ class TkUI:
         settings: Settings | None = None,
         env_path: Path | None = None,
         calls_dir: Path | None = None,
+        recording_dir: Path | None = None,
     ) -> None:
         import tkinter as tk  # imported here so --headless works without a display
         from tkinter import ttk
@@ -754,271 +1093,416 @@ class TkUI:
             if transcript_dir is not None
             else self.calls_dir / "transcripts"
         )
+        if recording_dir is not None:
+            self.recording_dir = Path(recording_dir)
+        elif transcript_dir is not None and calls_dir is None:
+            self.recording_dir = self.transcript_dir.parent / "recordings"
+        else:
+            self.recording_dir = resolve_directory(
+                None, self.settings.recording_dir, self.calls_dir / "recordings"
+            )
         self.log_dir = Path(log_dir) if log_dir is not None else self.calls_dir / "logs"
         self.record_toggle_callback = None
+        self.theme_name = "dark"
+        self.palette = theme_palette(self.theme_name)
+
+        self._events: queue.Queue = queue.Queue()
+        self._blocks: deque[dict] = deque(maxlen=500)
+        self._status: tuple[str, str] = ("info", "Запуск...")
+        self._level_db = -180.0
+        self._mic_level_db = -180.0
+        self._recording_active = False
+        self._live_call_info: CallInfo | None = None
+        self._viewing_call: CallSummary | None = None
+        self._calls: list[CallSummary] = []
+        self._interim_text = ""
+        self._user_interim_text = ""
+        self._closed = False
+        self._has_logo = False
+
         self.root = tk.Tk()
-        self._enable_dark_titlebar()
         self.root.title("Перевод звонка")
         self.root.attributes("-topmost", True)
-        self.root.configure(bg=self.BG)
-        self.root.geometry("860x580")
-        self.root.minsize(720, 480)
+        self.root.geometry("1120x700")
+        self.root.minsize(920, 560)
+        self._reload_calls()
+        self._build_ui()
+        self._apply_recording_state()
+        self._apply_pause_state()
+        self._render()
+        self._render_level()
+        self.root.after(100, self._poll)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # --- header: logo, title, controls -------------------------------------
-        header = tk.Frame(self.root, bg=self.BG)
-        header.pack(fill="x", padx=16, pady=(14, 0))
-        self._load_logo(header)
-        title_box = tk.Frame(header, bg=self.BG)
-        title_box.pack(side="left", padx=(10, 8) if self._has_logo else 0)
+    # -- layout ---------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        tk = self.tk
+        palette = self.palette
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.root.configure(bg=palette["bg"])
+        self._apply_titlebar_theme(self.theme_name == "dark")
+
+        container = tk.Frame(self.root, bg=palette["bg"])
+        container.pack(fill="both", expand=True)
+
+        # --- sidebar: header, actions, call list, status, folder buttons ----
+        sidebar = tk.Frame(container, bg=palette["sidebar"], width=330)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        self.sidebar = sidebar
+
+        side_header = tk.Frame(sidebar, bg=palette["sidebar"])
+        side_header.pack(fill="x", padx=12, pady=(12, 8))
+        self._load_logo(side_header, size=32)
+        titles = tk.Frame(side_header, bg=palette["sidebar"])
+        titles.pack(
+            side="left", padx=(8 if self._has_logo else 0, 0), fill="x", expand=True
+        )
         tk.Label(
-            title_box,
+            titles,
             text="Перевод звонка",
-            bg=self.BG,
-            fg=self.TEXT,
-            font=("Segoe UI", 15, "bold"),
+            bg=palette["sidebar"],
+            fg=palette["text"],
+            font=("Segoe UI", 13, "bold"),
+            anchor="w",
         ).pack(anchor="w")
         self.subtitle_var = tk.StringVar(value=self._subtitle_text())
         tk.Label(
-            title_box,
+            titles,
             textvariable=self.subtitle_var,
-            bg=self.BG,
-            fg=self.MUTED2,
-            font=("Segoe UI", 9),
+            bg=palette["sidebar"],
+            fg=palette["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
         ).pack(anchor="w")
 
-        self.clear_btn = tk.Button(
-            header,
-            text="Очистить",
-            command=self._on_clear,
-            relief="flat",
-            bg=self.CARD,
-            fg=self.MUTED,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-            font=("Segoe UI", 10),
+        actions = tk.Frame(sidebar, bg=palette["sidebar"])
+        actions.pack(fill="x", padx=12, pady=(0, 8))
+        actions.columnconfigure(0, weight=1)
+        actions.columnconfigure(1, weight=1)
+        self.record_btn = self._make_button(
+            actions, "Запись", self._on_record, primary=True
         )
-        self.clear_btn.pack(side="right")
-        self.pause_btn = tk.Button(
-            header,
-            text="⏸ Пауза",
-            command=self._on_pause,
-            relief="flat",
-            bg=self.CARD,
-            fg=self.TEXT,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-            font=("Segoe UI", 10, "bold"),
+        self.record_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
+        self.pause_btn = self._make_button(actions, "Пауза", self._on_pause)
+        self.pause_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=(0, 4))
+        self.settings_btn = self._make_button(actions, "Настройки", self._on_settings)
+        self.settings_btn.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+        self.theme_btn = self._make_button(
+            actions, self._theme_button_text(), self._on_toggle_theme
         )
-        self.pause_btn.pack(side="right", padx=(0, 8))
-        self.record_btn = tk.Button(
-            header,
-            text="⏺ Запись",
-            command=self._on_record,
-            relief="flat",
-            bg=self.CARD,
-            fg=self.TEXT,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-            font=("Segoe UI", 10),
-        )
-        self.record_btn.pack(side="right", padx=(0, 8))
-        self.settings_btn = tk.Button(
-            header,
-            text="⚙",
-            command=self._on_settings,
-            relief="flat",
-            bg=self.CARD,
-            fg=self.MUTED,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
-            bd=0,
-            padx=10,
-            pady=5,
-            cursor="hand2",
-            font=("Segoe UI", 11),
-        )
-        self.settings_btn.pack(side="right", padx=(0, 8))
+        self.theme_btn.grid(row=1, column=1, sticky="ew", padx=(4, 0))
 
-        # --- status bar: dot + message + level meter ---------------------------
-        status_bar = tk.Frame(self.root, bg=self.CARD)
-        status_bar.pack(fill="x", padx=16, pady=(12, 0))
-        self.status_dot = tk.Canvas(
-            status_bar, width=10, height=10, bg=self.CARD, highlightthickness=0
-        )
-        self.status_dot.pack(side="left", padx=(10, 8), pady=8)
-        self.status_dot.create_oval(1, 1, 9, 9, fill="#8a8f98", outline="", tags="dot")
-        self.status_var = tk.StringVar(value="Запуск...")
+        calls_label_row = tk.Frame(sidebar, bg=palette["sidebar"])
+        calls_label_row.pack(fill="x", padx=14, pady=(4, 2))
         tk.Label(
-            status_bar,
-            textvariable=self.status_var,
-            anchor="w",
-            bg=self.CARD,
-            fg=self.MUTED,
-            font=("Segoe UI", 10),
-        ).pack(side="left", fill="x", expand=True)
-        self.level_bar = tk.Canvas(
-            status_bar, width=90, height=8, bg=self.BG, highlightthickness=0
-        )
-        self.level_bar.pack(side="right", padx=(8, 0))
-        tk.Label(
-            status_bar,
-            text="мик",
-            bg=self.CARD,
-            fg=self.MUTED2,
+            calls_label_row,
+            text="Звонки",
+            bg=palette["sidebar"],
+            fg=palette["muted"],
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        self.refresh_btn = tk.Button(
+            calls_label_row,
+            text="Обновить",
+            command=self._refresh_calls_ui,
+            relief="flat",
+            bg=palette["sidebar"],
+            fg=palette["muted"],
+            activebackground=palette["sidebar"],
+            activeforeground=palette["text"],
+            bd=0,
+            padx=4,
+            pady=0,
+            cursor="hand2",
             font=("Segoe UI", 8),
-        ).pack(side="right")
-        self.mic_level_bar = tk.Canvas(
-            status_bar, width=60, height=8, bg=self.BG, highlightthickness=0
-        )
-        self.mic_level_bar.pack(side="right", padx=(8, 2))
-
-        # --- chat area (caller left, user right, scrollable) ---------------------
-        chat_frame = tk.Frame(self.root, bg=self.BG)
-        chat_frame.pack(fill="both", expand=True, padx=16, pady=(10, 4))
-        self.text = tk.Text(
-            chat_frame,
-            wrap="word",
-            bg=self.BG,
-            fg=self.TEXT,
-            insertbackground=self.TEXT,
-            relief="flat",
-            padx=8,
-            pady=8,
-            font=("Segoe UI", 13),
             highlightthickness=0,
         )
+        self.refresh_btn.pack(side="right")
+
+        # Bottom items are packed before the expanding list so they keep height.
+        status_panel = tk.Frame(sidebar, bg=palette["header"])
+        status_panel.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+        status_row = tk.Frame(status_panel, bg=palette["header"])
+        status_row.pack(fill="x", padx=8, pady=(6, 2))
+        self.status_dot = tk.Canvas(
+            status_row, width=10, height=10, bg=palette["header"], highlightthickness=0
+        )
+        self.status_dot.pack(side="left", padx=(0, 6), anchor="n")
+        self.status_dot.create_oval(
+            1, 1, 9, 9, fill=palette["info"], outline="", tags="dot"
+        )
+        self.status_var = tk.StringVar(value=self._status[1])
+        self.status_label = tk.Label(
+            status_row,
+            textvariable=self.status_var,
+            bg=palette["header"],
+            fg=palette["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=268,
+        )
+        self.status_label.pack(side="left", fill="x", expand=True)
+        level_row = tk.Frame(status_panel, bg=palette["header"])
+        level_row.pack(fill="x", padx=8, pady=(0, 6))
+        tk.Label(
+            level_row,
+            text="звук",
+            bg=palette["header"],
+            fg=palette["muted2"],
+            font=("Segoe UI", 7),
+        ).pack(side="left")
+        self.level_bar = tk.Canvas(
+            level_row, width=80, height=6, bg=palette["sidebar"], highlightthickness=0
+        )
+        self.level_bar.pack(side="left", padx=(4, 10))
+        tk.Label(
+            level_row,
+            text="мик",
+            bg=palette["header"],
+            fg=palette["muted2"],
+            font=("Segoe UI", 7),
+        ).pack(side="left")
+        self.mic_level_bar = tk.Canvas(
+            level_row, width=60, height=6, bg=palette["sidebar"], highlightthickness=0
+        )
+        self.mic_level_bar.pack(side="left", padx=(4, 0))
+
+        footer = tk.Frame(sidebar, bg=palette["sidebar"])
+        footer.pack(side="bottom", fill="x", padx=12, pady=(0, 3))
+        self.calls_btn = self._make_button(footer, "Папка звонков", self._on_open_calls)
+        self.calls_btn.pack(side="left", fill="x", expand=True, padx=(0, 3))
+        self.logs_btn = self._make_button(footer, "Логи", self._on_open_logs)
+        self.logs_btn.pack(side="left", padx=(3, 0))
+
+        list_frame = tk.Frame(sidebar, bg=palette["sidebar"])
+        list_frame.pack(fill="both", expand=True)
+        self.calls_canvas = tk.Canvas(
+            list_frame, bg=palette["sidebar"], highlightthickness=0, bd=0
+        )
+        self.calls_scrollbar = tk.Scrollbar(
+            list_frame,
+            orient="vertical",
+            command=self.calls_canvas.yview,
+            bg=palette["sidebar"],
+            troughcolor=palette["sidebar"],
+            activebackground=palette["scroll"],
+            bd=0,
+            highlightthickness=0,
+            relief="flat",
+            width=8,
+        )
+        self.calls_canvas.configure(yscrollcommand=self.calls_scrollbar.set)
+        self.calls_scrollbar.pack(side="right", fill="y")
+        self.calls_canvas.pack(side="left", fill="both", expand=True)
+        self.calls_inner = tk.Frame(self.calls_canvas, bg=palette["sidebar"])
+        self.calls_window = self.calls_canvas.create_window(
+            (0, 0), window=self.calls_inner, anchor="nw"
+        )
+        self.calls_inner.bind(
+            "<Configure>",
+            lambda _event: self.calls_canvas.configure(
+                scrollregion=self.calls_canvas.bbox("all")
+            ),
+        )
+        self.calls_canvas.bind(
+            "<Configure>",
+            lambda event: self.calls_canvas.itemconfigure(
+                self.calls_window, width=event.width
+            ),
+        )
+        self.calls_canvas.bind("<MouseWheel>", self._on_calls_mousewheel)
+
+        # --- chat area: header, messages, interim line ----------------------
+        chat = tk.Frame(container, bg=palette["bg"])
+        chat.pack(side="left", fill="both", expand=True)
+        self.chat_frame = chat
+
+        header = tk.Frame(chat, bg=palette["header"], height=58)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        title_box = tk.Frame(header, bg=palette["header"])
+        title_box.pack(side="left", fill="x", expand=True, padx=16)
+        self.chat_title_var = tk.StringVar(value=self._chat_title_text())
+        tk.Label(
+            title_box,
+            textvariable=self.chat_title_var,
+            bg=palette["header"],
+            fg=palette["text"],
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        ).pack(anchor="w")
+        self.chat_subtitle_var = tk.StringVar(value=self._chat_subtitle_text())
+        tk.Label(
+            title_box,
+            textvariable=self.chat_subtitle_var,
+            bg=palette["header"],
+            fg=palette["muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(anchor="w")
+        header_buttons = tk.Frame(header, bg=palette["header"])
+        header_buttons.pack(side="right", padx=12)
+        self.back_btn = self._make_button(header_buttons, "К текущему", self._on_back)
+        self.open_file_btn = self._make_button(
+            header_buttons, "Открыть текст", self._on_open_viewed_file
+        )
+        self.open_audio_btn = self._make_button(
+            header_buttons, "Открыть запись", self._on_open_viewed_audio
+        )
+        self.clear_btn = self._make_button(header_buttons, "Очистить", self._on_clear)
+        self._update_header_buttons()
+
+        interim_bar = tk.Frame(chat, bg=palette["bg"])
+        interim_bar.pack(side="bottom", fill="x", padx=20, pady=(0, 8))
+        self.interim_var = tk.StringVar(value=self._interim_text)
+        self.user_interim_var = tk.StringVar(value=self._user_interim_text)
+        tk.Label(
+            interim_bar,
+            textvariable=self.interim_var,
+            bg=palette["bg"],
+            fg=palette["muted"],
+            font=("Segoe UI", 10, "italic"),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        tk.Label(
+            interim_bar,
+            textvariable=self.user_interim_var,
+            bg=palette["bg"],
+            fg=palette["accent"],
+            font=("Segoe UI", 10, "italic"),
+            anchor="e",
+        ).pack(side="right")
+
+        body = tk.Frame(chat, bg=palette["bg"])
+        body.pack(fill="both", expand=True)
+        self.text = tk.Text(
+            body,
+            wrap="word",
+            bg=palette["bg"],
+            fg=palette["text"],
+            insertbackground=palette["text"],
+            relief="flat",
+            padx=18,
+            pady=12,
+            font=("Segoe UI", 13),
+            highlightthickness=0,
+            bd=0,
+        )
         self.scrollbar = tk.Scrollbar(
-            chat_frame,
+            body,
             orient="vertical",
             command=self.text.yview,
-            bg=self.CARD,
-            troughcolor=self.BG,
-            activebackground=self.MUTED,
+            bg=palette["bg"],
+            troughcolor=palette["bg"],
+            activebackground=palette["scroll"],
             bd=0,
             highlightthickness=0,
             relief="flat",
             width=10,
         )
         self.text.configure(yscrollcommand=self.scrollbar.set)
-        self.scrollbar.pack(side="right", fill="y", padx=(4, 0))
+        self.scrollbar.pack(side="right", fill="y")
         self.text.pack(side="left", fill="both", expand=True)
+        self._configure_text_tags()
+        self.text.configure(state="disabled")
+        self._render_calls()
+
+    def _configure_text_tags(self) -> None:
+        palette = self.palette
+        bubble_in = {
+            "background": palette["card"],
+            "lmargin1": 14,
+            "lmargin2": 14,
+            "rmargin": 150,
+        }
+        bubble_out = {
+            "background": palette["bubble_out"],
+            "lmargin1": 170,
+            "lmargin2": 170,
+            "rmargin": 18,
+            "justify": "right",
+        }
         self.text.tag_configure(
-            "en",
-            foreground=self.MUTED,
+            "bubble_in",
+            foreground=palette["text"],
+            font=("Segoe UI", 13, "bold"),
+            spacing1=4,
+            **bubble_in,
+        )
+        self.text.tag_configure(
+            "bubble_in_en",
+            foreground=palette["muted"],
+            font=("Segoe UI", 10),
+            **bubble_in,
+        )
+        self.text.tag_configure(
+            "bubble_in_pending",
+            foreground=palette["pending"],
+            font=("Segoe UI", 10, "italic"),
+            **bubble_in,
+        )
+        self.text.tag_configure(
+            "bubble_in_meta",
+            foreground=palette["muted2"],
+            font=("Segoe UI", 8),
+            spacing3=10,
+            **bubble_in,
+        )
+        self.text.tag_configure(
+            "bubble_out",
+            foreground=palette["text"],
+            font=("Segoe UI", 12),
+            spacing1=6,
+            **bubble_out,
+        )
+        self.text.tag_configure(
+            "bubble_out_meta",
+            foreground=palette["muted"],
+            font=("Segoe UI", 8),
+            spacing3=10,
+            **bubble_out,
+        )
+        self.text.tag_configure(
+            "empty",
+            foreground=palette["muted"],
             font=("Segoe UI", 11),
-            lmargin1=8,
-            lmargin2=8,
-        )
-        self.text.tag_configure(
-            "ru",
-            foreground=self.TEXT,
-            font=("Segoe UI", 18, "bold"),
-            lmargin1=8,
-            lmargin2=8,
-            spacing3=6,
-        )
-        self.text.tag_configure(
-            "pending",
-            foreground=self.PEND,
-            font=("Segoe UI", 18, "bold"),
-            lmargin1=8,
-            lmargin2=8,
-        )
-        self.text.tag_configure(
-            "user",
-            foreground="#e8f1ff",
-            background="#1b2a44",
-            justify="right",
-            rmargin=12,
-            lmargin1=80,
-            lmargin2=80,
-            spacing1=8,
-            spacing3=8,
-            font=("Segoe UI", 14, "bold"),
+            justify="center",
+            spacing1=40,
         )
         self.text.tag_configure("gap", font=("Segoe UI", 5))
-        self.text.configure(state="disabled")
 
-        interim_row = tk.Frame(self.root, bg=self.BG)
-        interim_row.pack(fill="x", padx=20, pady=(0, 4))
-        self.interim_var = tk.StringVar(value="")
-        self.user_interim_var = tk.StringVar(value="")
-        tk.Label(
-            interim_row,
-            textvariable=self.interim_var,
-            anchor="w",
-            bg=self.BG,
-            fg=self.MUTED2,
-            font=("Segoe UI", 12, "italic"),
-        ).pack(side="left", fill="x", expand=True)
-        tk.Label(
-            interim_row,
-            textvariable=self.user_interim_var,
-            anchor="e",
-            bg=self.BG,
-            fg=self.ACCENT,
-            font=("Segoe UI", 11, "italic"),
-        ).pack(side="right")
-
-        # --- footer: open call data / log folders ------------------------------
-        footer = tk.Frame(self.root, bg=self.BG)
-        footer.pack(fill="x", padx=16, pady=(0, 12))
-        self.calls_btn = tk.Button(
-            footer,
-            text="📂 Папка звонков",
-            command=self._on_open_calls,
+    def _make_button(self, parent, text: str, command, primary: bool = False):
+        palette = self.palette
+        if primary:
+            bg = palette["accent"]
+            fg = palette["accent_text"]
+            active_bg = palette["accent"]
+            active_fg = palette["accent_text"]
+        else:
+            bg = palette["button"]
+            fg = palette["text"]
+            active_bg = palette["button_active"]
+            active_fg = palette["text"]
+        return self.tk.Button(
+            parent,
+            text=text,
+            command=command,
             relief="flat",
-            bg=self.CARD,
-            fg=self.MUTED,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
+            bg=bg,
+            fg=fg,
+            activebackground=active_bg,
+            activeforeground=active_fg,
             bd=0,
-            padx=12,
+            padx=10,
             pady=5,
             cursor="hand2",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 9, "bold" if primary else "normal"),
+            highlightthickness=0,
         )
-        self.calls_btn.pack(side="left")
-        self.logs_btn = tk.Button(
-            footer,
-            text="📄 Логи",
-            command=self._on_open_logs,
-            relief="flat",
-            bg=self.CARD,
-            fg=self.MUTED,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-            font=("Segoe UI", 10),
-        )
-        self.logs_btn.pack(side="left", padx=(8, 0))
-
-        self._events: queue.Queue = queue.Queue()
-        self._blocks: deque[dict] = deque(
-            maxlen=80
-        )  # caller {"role", "en", "ru"}; user {"role", "text"}
-        self._status: tuple[str, str] = ("info", "Запуск...")
-        self._level_db = -180.0
-        self._mic_level_db = -180.0
-        self._recording_active = False
-        self.root.after(100, self._poll)
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._closed = False
 
     # -- logo / window chrome -------------------------------------------------
 
@@ -1031,13 +1515,13 @@ class TkUI:
         except Exception:
             log.debug("DPI awareness unavailable", exc_info=True)
 
-    def _enable_dark_titlebar(self) -> None:
-        """Use the Windows 11 immersive dark title bar."""
+    def _apply_titlebar_theme(self, dark: bool) -> None:
+        """Match the Windows title bar to the active theme."""
         try:
             import ctypes
 
             hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-            value = ctypes.c_int(1)
+            value = ctypes.c_int(1 if dark else 0)
             for attribute in (
                 20,
                 19,
@@ -1050,16 +1534,20 @@ class TkUI:
                 ):
                     break
         except Exception:
-            log.debug("dark titlebar unavailable", exc_info=True)
+            log.debug("titlebar theme unavailable", exc_info=True)
 
-    def _load_logo(self, parent) -> None:
-        """Show the app logo in the header and as the window icon, if present."""
+    def _load_logo(self, parent, size: int = 32) -> None:
+        """Show the app logo in the sidebar and as the window icon, if present."""
         self._has_logo = False
-        candidates = (
-            sorted(PROJECT_ROOT.glob("assets/logo.*"))
-            if LOGO_GLOB.parent.exists()
-            else []
-        )
+        assets = PROJECT_ROOT / "assets"
+        candidates: list[Path] = []
+        preferred = assets / "logo.png"
+        if preferred.is_file():
+            candidates.append(preferred)
+        if assets.is_dir():
+            for candidate in sorted(assets.glob("logo.*")):
+                if candidate not in candidates:
+                    candidates.append(candidate)
         for candidate in candidates:
             try:
                 photo = self.tk.PhotoImage(file=str(candidate))
@@ -1068,13 +1556,17 @@ class TkUI:
                     "logo candidate %s not readable by Tk", candidate, exc_info=True
                 )
                 continue
-            small = self._subsample_to(photo, 32)
+            small = self._subsample_to(photo, size)
             icon = self._subsample_to(photo, 128)
             self._logo_photo = small  # keep references alive
             self._icon_photo = icon
-            tk_label = self.tk.Label(parent, image=small, bg=self.BG)
-            tk_label.pack(side="left")
-            self.root.iconphoto(True, icon)
+            self.tk.Label(parent, image=small, bg=parent.cget("bg"), bd=0).pack(
+                side="left"
+            )
+            try:
+                self.root.iconphoto(True, icon)
+            except Exception:
+                log.debug("cannot set window icon", exc_info=True)
             self._has_logo = True
             break
 
@@ -1119,16 +1611,347 @@ class TkUI:
     def set_mic_level(self, db: float) -> None:
         self._events.put(("mic_level", db))
 
-    # -- tk main thread ------------------------------------------------------
+    def set_call_info(self, info: CallInfo | None) -> None:
+        self._events.put(("call_info", info))
+
+    def refresh_calls(self) -> None:
+        self._events.put(("refresh_calls",))
+
+    # -- text helpers ---------------------------------------------------------
 
     def _subtitle_text(self) -> str:
         return f"Deepgram · {self.settings.provider_label} · EN → RU"
 
-    def _apply_recording_state(self) -> None:
-        if self._recording_active:
-            self.record_btn.configure(text="⏹ Стоп запись", fg="#fecaca")
+    def _theme_button_text(self) -> str:
+        return "Светлая тема" if self.theme_name == "dark" else "Тёмная тема"
+
+    def _chat_title_text(self) -> str:
+        if self._viewing_call is not None:
+            return self._viewing_call.title
+        if self._live_call_info is not None and self._live_call_info.contact:
+            return self._live_call_info.contact
+        return "Текущий разговор"
+
+    def _chat_subtitle_text(self) -> str:
+        if self._viewing_call is not None:
+            summary = self._viewing_call
+            parts = [f"{summary.started_at:%d.%m.%Y %H:%M}"]
+            if summary.info.direction:
+                parts.append(DIRECTION_HEADER_LABELS.get(summary.info.direction, ""))
+            parts.append("сохранённый звонок")
+            return " · ".join(part for part in parts if part)
+        parts = []
+        if self._live_call_info is not None and self._live_call_info.direction:
+            parts.append(
+                DIRECTION_HEADER_LABELS.get(self._live_call_info.direction, "")
+            )
+        parts.append(self._subtitle_text())
+        return " · ".join(part for part in parts if part)
+
+    def _update_chat_header(self) -> None:
+        if not hasattr(self, "chat_title_var"):
+            return
+        self.chat_title_var.set(self._chat_title_text())
+        self.chat_subtitle_var.set(self._chat_subtitle_text())
+        if self._viewing_call is not None:
+            has_transcript = self._viewing_call.transcript_path is not None
+            self.open_file_btn.configure(
+                text="Открыть текст" if has_transcript else "Открыть файл"
+            )
+            self.open_audio_btn.configure(text="Открыть запись")
         else:
-            self.record_btn.configure(text="⏺ Запись", fg=self.TEXT)
+            self.open_file_btn.configure(text="Открыть текст")
+
+    def _update_header_buttons(self) -> None:
+        for button in (self.back_btn, self.open_file_btn, self.open_audio_btn):
+            button.pack_forget()
+        self.clear_btn.pack_forget()
+        if self._viewing_call is not None:
+            self.back_btn.pack(side="right", padx=(6, 0))
+            has_transcript = self._viewing_call.transcript_path is not None
+            has_audio = self._viewing_call.recording_path is not None
+            if has_transcript or has_audio:
+                self.open_file_btn.pack(side="right", padx=(6, 0))
+            if has_transcript and has_audio:
+                self.open_audio_btn.pack(side="right")
+        else:
+            self.clear_btn.pack(side="right")
+
+    def _insert_caller_bubble(
+        self, ru: str | None, en: str | None, time_text: str, pending: bool
+    ) -> None:
+        if pending:
+            if en:
+                self.text.insert("end", f"{en}\n", "bubble_in_en")
+            self.text.insert("end", "… перевод\n", "bubble_in_pending")
+        else:
+            self.text.insert("end", f"{ru or en or ''}\n", "bubble_in")
+            if en and ru:
+                self.text.insert("end", f"{en}\n", "bubble_in_en")
+        self.text.insert(
+            "end", (f"{time_text}\n" if time_text else "\n"), "bubble_in_meta"
+        )
+
+    def _insert_user_bubble(self, content: str, time_text: str) -> None:
+        self.text.insert("end", f"{content}\n", "bubble_out")
+        self.text.insert(
+            "end", (f"{time_text}\n" if time_text else "\n"), "bubble_out_meta"
+        )
+
+    def _render(self) -> None:
+        if not hasattr(self, "text"):
+            return
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        if self._viewing_call is not None:
+            messages = self._viewing_call.messages
+            if not messages:
+                self.text.insert(
+                    "end",
+                    "В этом звонке нет текстовой расшифровки — "
+                    "доступна только аудиозапись.",
+                    "empty",
+                )
+            else:
+                for index, message in enumerate(messages):
+                    if index:
+                        self.text.insert("end", "\n", "gap")
+                    short_time = message.time[:5]
+                    if message.role == "user":
+                        self._insert_user_bubble(message.text, short_time)
+                    else:
+                        self._insert_caller_bubble(
+                            message.text,
+                            message.original,
+                            short_time,
+                            pending=False,
+                        )
+        elif not self._blocks:
+            self.text.insert(
+                "end",
+                "Текущий разговор появится здесь. Начните звонок через Phone Link "
+                "или нажмите «Запись».",
+                "empty",
+            )
+        else:
+            for index, block in enumerate(self._blocks):
+                if index:
+                    self.text.insert("end", "\n", "gap")
+                if block["role"] == "user":
+                    self._insert_user_bubble(block["text"], block.get("time", ""))
+                else:
+                    self._insert_caller_bubble(
+                        block["ru"],
+                        block["en"],
+                        block.get("time", ""),
+                        pending=block["ru"] is None,
+                    )
+        self.text.see("end")
+        self.text.configure(state="disabled")
+
+    def _render_level(self) -> None:
+        """Draw the input level as a small bar: -90 dB -> empty, 0 dB -> full."""
+        if not hasattr(self, "level_bar"):
+            return
+        palette = self.palette
+        self.level_bar.delete("fill")
+        if self._level_db > -90:
+            frac = min(1.0, max(0.0, (self._level_db + 90) / 90))
+            color = (
+                palette["ok"]
+                if self._level_db > SOUND_DB_THRESHOLD
+                else palette["muted2"]
+            )
+            self.level_bar.create_rectangle(
+                0, 0, int(80 * frac), 6, fill=color, outline="", tags="fill"
+            )
+        self.mic_level_bar.delete("fill")
+        if self._mic_level_db > -90:
+            frac = min(1.0, max(0.0, (self._mic_level_db + 90) / 90))
+            self.mic_level_bar.create_rectangle(
+                0, 0, int(60 * frac), 6, fill=palette["accent"], outline="", tags="fill"
+            )
+
+    # -- call list ------------------------------------------------------------
+
+    def _reload_calls(self) -> None:
+        try:
+            self._calls = list_call_summaries(self.transcript_dir, self.recording_dir)
+        except Exception:
+            log.debug("ui: cannot list calls", exc_info=True)
+            self._calls = []
+        if self._viewing_call is not None:
+            match = next(
+                (
+                    summary
+                    for summary in self._calls
+                    if summary.key == self._viewing_call.key
+                ),
+                None,
+            )
+            self._viewing_call = match
+        if hasattr(self, "calls_inner") and self.calls_inner.winfo_exists():
+            self._render_calls()
+            self._update_chat_header()
+            self._update_header_buttons()
+
+    def _render_calls(self) -> None:
+        if not hasattr(self, "calls_inner") or not self.calls_inner.winfo_exists():
+            return
+        tk = self.tk
+        palette = self.palette
+        for child in self.calls_inner.winfo_children():
+            child.destroy()
+        if not self._calls:
+            tk.Label(
+                self.calls_inner,
+                text="Пока нет сохранённых звонков",
+                bg=palette["sidebar"],
+                fg=palette["muted2"],
+                font=("Segoe UI", 9),
+                anchor="w",
+                justify="left",
+                wraplength=250,
+            ).pack(fill="x", padx=14, pady=12)
+            return
+        selected_key = (
+            self._viewing_call.key if self._viewing_call is not None else None
+        )
+        for summary in self._calls:
+            selected = summary.key == selected_key
+            bg = palette["selected"] if selected else palette["sidebar"]
+            row = tk.Frame(self.calls_inner, bg=bg, cursor="hand2")
+            row.pack(fill="x")
+            top = tk.Frame(row, bg=bg)
+            top.pack(fill="x", padx=12, pady=(8, 0))
+            tk.Label(
+                top,
+                text=summary.title,
+                bg=bg,
+                fg=palette["text"],
+                font=("Segoe UI", 10, "bold"),
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True)
+            tk.Label(
+                top,
+                text=f"{summary.started_at:%d.%m %H:%M}",
+                bg=bg,
+                fg=palette["muted2"],
+                font=("Segoe UI", 8),
+                anchor="e",
+            ).pack(side="right")
+            meta_parts = []
+            if summary.info.direction:
+                meta_parts.append(
+                    DIRECTION_HEADER_LABELS.get(summary.info.direction, "")
+                )
+            if summary.recording_path is not None:
+                meta_parts.append("аудио")
+            if summary.transcript_path is not None:
+                meta_parts.append("текст")
+            meta = " · ".join(part for part in meta_parts if part)
+            if meta:
+                tk.Label(
+                    row,
+                    text=meta,
+                    bg=bg,
+                    fg=palette["muted2"],
+                    font=("Segoe UI", 8),
+                    anchor="w",
+                ).pack(fill="x", padx=12)
+            tk.Label(
+                row,
+                text=summary.preview or "Нет текста",
+                bg=bg,
+                fg=palette["muted"],
+                font=("Segoe UI", 9),
+                anchor="w",
+                justify="left",
+                wraplength=280,
+            ).pack(fill="x", padx=12, pady=(0, 8))
+            tk.Frame(self.calls_inner, bg=palette["border"], height=1).pack(
+                fill="x", padx=10
+            )
+            self._bind_call_events(row, summary)
+
+    def _bind_call_events(self, widget, summary: CallSummary) -> None:
+        widget.bind("<Button-1>", lambda _event, item=summary: self._select_call(item))
+        widget.bind("<MouseWheel>", self._on_calls_mousewheel)
+        for child in widget.winfo_children():
+            self._bind_call_events(child, summary)
+
+    def _on_calls_mousewheel(self, event):
+        self.calls_canvas.yview_scroll(int(-event.delta / 120), "units")
+        return "break"
+
+    def _select_call(self, summary: CallSummary) -> None:
+        log.info("ui: open saved call %s", summary.key)
+        self._viewing_call = summary
+        self._update_chat_header()
+        self._update_header_buttons()
+        self._render_calls()
+        self._render()
+
+    def _on_back(self) -> None:
+        log.info("ui: back to live conversation")
+        self._viewing_call = None
+        self._update_chat_header()
+        self._update_header_buttons()
+        self._render_calls()
+        self._render()
+
+    def _on_open_viewed_file(self) -> None:
+        if self._viewing_call is None:
+            return
+        path = self._viewing_call.transcript_path or self._viewing_call.recording_path
+        self._open_path(path)
+
+    def _on_open_viewed_audio(self) -> None:
+        if self._viewing_call is None:
+            return
+        self._open_path(self._viewing_call.recording_path)
+
+    def _open_path(self, path: Path | None) -> None:
+        if path is None:
+            return
+        try:
+            os.startfile(str(path))
+        except Exception as exc:
+            log.exception("ui: cannot open call file")
+            self.set_status("error", f"Не удалось открыть файл: {exc}")
+
+    def _refresh_calls_ui(self) -> None:
+        self._reload_calls()
+
+    # -- events / state -------------------------------------------------------
+
+    def _apply_recording_state(self) -> None:
+        if not hasattr(self, "record_btn") or not self.record_btn.winfo_exists():
+            return
+        if self._recording_active:
+            self.record_btn.configure(
+                text="Стоп",
+                bg="#b91c1c",
+                fg="#ffffff",
+                activebackground="#991b1b",
+                activeforeground="#ffffff",
+            )
+        else:
+            palette = self.palette
+            self.record_btn.configure(
+                text="Запись",
+                bg=palette["accent"],
+                fg=palette["accent_text"],
+                activebackground=palette["accent"],
+                activeforeground=palette["accent_text"],
+            )
+
+    def _apply_pause_state(self) -> None:
+        if not hasattr(self, "pause_btn") or not self.pause_btn.winfo_exists():
+            return
+        self.pause_btn.configure(
+            text="Продолжить" if self.pause_event.is_set() else "Пауза"
+        )
 
     def _poll(self) -> None:
         try:
@@ -1142,70 +1965,84 @@ class TkUI:
                 elif kind == "mic_level":
                     self._mic_level_db = event[1]
                 elif kind == "interim":
+                    self._interim_text = event[1]
                     self.interim_var.set(event[1])
                 elif kind == "user_interim":
+                    self._user_interim_text = event[1]
                     self.user_interim_var.set(event[1])
                 elif kind == "final":
+                    self._interim_text = ""
                     self.interim_var.set("")
-                    self._blocks.append({"role": "caller", "en": event[1], "ru": None})
-                    self._render()
+                    self._blocks.append(
+                        {
+                            "role": "caller",
+                            "en": event[1],
+                            "ru": None,
+                            "time": datetime.now().strftime("%H:%M"),
+                        }
+                    )
+                    if self._viewing_call is None:
+                        self._render()
                 elif kind == "user_final":
+                    self._user_interim_text = ""
                     self.user_interim_var.set("")
-                    self._blocks.append({"role": "user", "text": event[1]})
-                    self._render()
+                    self._blocks.append(
+                        {
+                            "role": "user",
+                            "text": event[1],
+                            "time": datetime.now().strftime("%H:%M"),
+                        }
+                    )
+                    if self._viewing_call is None:
+                        self._render()
                 elif kind == "ru":
                     for block in self._blocks:
                         if block["role"] == "caller" and block["ru"] is None:
                             block["ru"] = event[1]
                             break
-                    self._render()
+                    if self._viewing_call is None:
+                        self._render()
                 elif kind == "recording":
                     self._recording_active = bool(event[1])
                     self._apply_recording_state()
+                    if event[1]:
+                        if self._viewing_call is not None:
+                            self._viewing_call = None
+                            self._update_chat_header()
+                            self._update_header_buttons()
+                            self._render_calls()
+                        self._render()
+                    else:
+                        self._reload_calls()
+                        self._render()
+                elif kind == "call_info":
+                    info = event[1]
+                    self._live_call_info = info
+                    if info is not None and self._viewing_call is not None:
+                        self._viewing_call = None
+                        self._update_header_buttons()
+                        self._render_calls()
+                        self._render()
+                    elif info is None:
+                        self._reload_calls()
+                    self._update_chat_header()
+                elif kind == "refresh_calls":
+                    self._reload_calls()
         except queue.Empty:
             pass
-        self.status_var.set(self._status[1])
-        self.status_dot.itemconfigure(
-            "dot", fill=self.KIND_COLORS.get(self._status[0], "#8a8f98")
-        )
-        self._render_level()
-        if not self._closed:
+        if self._closed:
+            return
+        try:
+            self.status_var.set(self._status[1])
+            self.status_dot.itemconfigure(
+                "dot", fill=self.palette.get(self._status[0], self.palette["info"])
+            )
+            self._render_level()
             self.root.after(100, self._poll)
+        except self.tk.TclError:
+            pass
 
-    def _render_level(self) -> None:
-        """Draw the input level as a small bar: -90 dB -> empty, 0 dB -> full."""
-        self.level_bar.delete("fill")
-        width = 90
-        if self._level_db > -90:
-            frac = min(1.0, max(0.0, (self._level_db + 90) / 90))
-            color = "#22c55e" if self._level_db > SOUND_DB_THRESHOLD else self.MUTED2
-            self.level_bar.create_rectangle(
-                0, 0, int(width * frac), 8, fill=color, outline="", tags="fill"
-            )
-        self.mic_level_bar.delete("fill")
-        width = 60
-        if self._mic_level_db > -90:
-            frac = min(1.0, max(0.0, (self._mic_level_db + 90) / 90))
-            self.mic_level_bar.create_rectangle(
-                0, 0, int(width * frac), 8, fill=self.ACCENT, outline="", tags="fill"
-            )
-
-    def _render(self) -> None:
-        self.text.configure(state="normal")
-        self.text.delete("1.0", "end")
-        for index, block in enumerate(self._blocks):
-            if index:
-                self.text.insert("end", "\n", "gap")
-            if block["role"] == "user":
-                self.text.insert("end", f"{block['text']}\n", "user")
-            else:
-                self.text.insert("end", f"EN: {block['en']}\n", "en")
-                if block["ru"] is None:
-                    self.text.insert("end", "… перевод\n", "pending")
-                else:
-                    self.text.insert("end", f"{block['ru']}\n", "ru")
-        self.text.see("end")
-        self.text.configure(state="disabled")
+    # -- actions --------------------------------------------------------------
 
     def _on_record(self) -> None:
         callback = self.record_toggle_callback
@@ -1215,32 +2052,57 @@ class TkUI:
         else:
             self.set_status("info", "Запись: подождите, конвейер запускается…")
 
+    def _on_toggle_theme(self) -> None:
+        self.theme_name = toggle_theme(self.theme_name)
+        self.palette = theme_palette(self.theme_name)
+        log.info("ui: theme switched to %s", self.theme_name)
+        self._build_ui()
+        self._apply_recording_state()
+        self._apply_pause_state()
+        self._update_chat_header()
+        self._render()
+        self._render_calls()
+        self._render_level()
+
     def _on_settings(self) -> None:
         log.info("ui: settings opened")
         tk = self.tk
         ttk = self.ttk
+        palette = self.palette
         dialog = tk.Toplevel(self.root)
         dialog.title("Настройки")
-        dialog.configure(bg=self.BG)
-        dialog.geometry("560x620")
+        dialog.configure(bg=palette["sidebar"])
+        dialog.geometry("560x640")
         dialog.resizable(False, False)
         dialog.attributes("-topmost", True)
         dialog.transient(self.root)
+        style = ttk.Style(dialog)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "App.TCombobox",
+            fieldbackground=palette["input"],
+            background=palette["input"],
+            foreground=palette["text"],
+            arrowcolor=palette["text"],
+        )
 
-        def label(text: str, muted: bool = False):
+        def label(text: str, muted: bool = True):
             return tk.Label(
                 dialog,
                 text=text,
-                bg=self.BG,
-                fg=self.MUTED if muted else self.TEXT,
+                bg=palette["sidebar"],
+                fg=palette["muted"] if muted else palette["text"],
                 font=("Segoe UI", 10 if muted else 11),
                 anchor="w",
                 justify="left",
             )
 
-        label("Провайдер перевода", muted=True).pack(fill="x", padx=20, pady=(16, 4))
+        label("Провайдер перевода").pack(fill="x", padx=20, pady=(16, 4))
         provider_var = tk.StringVar(value=self.settings.provider)
-        row = tk.Frame(dialog, bg=self.BG)
+        row = tk.Frame(dialog, bg=palette["sidebar"])
         row.pack(fill="x", padx=20)
         for code in ("openai", "openrouter"):
             tk.Radiobutton(
@@ -1248,11 +2110,11 @@ class TkUI:
                 text=PROVIDER_LABELS[code],
                 variable=provider_var,
                 value=code,
-                bg=self.BG,
-                fg=self.TEXT,
-                selectcolor=self.CARD,
-                activebackground=self.BG,
-                activeforeground=self.TEXT,
+                bg=palette["sidebar"],
+                fg=palette["text"],
+                selectcolor=palette["input"],
+                activebackground=palette["sidebar"],
+                activeforeground=palette["text"],
                 font=("Segoe UI", 10),
             ).pack(side="left", padx=(0, 16))
 
@@ -1265,57 +2127,64 @@ class TkUI:
             self.settings.deepgram_model or "nova-3"
         ]
 
-        label("Модель Deepgram (распознавание)", muted=True).pack(
-            fill="x", padx=20, pady=(12, 2)
-        )
+        label("Модель Deepgram (распознавание)").pack(fill="x", padx=20, pady=(12, 2))
         deepgram_var = tk.StringVar(value=self.settings.deepgram_model)
         deepgram_combo = ttk.Combobox(
-            dialog, textvariable=deepgram_var, values=deepgram_models
+            dialog,
+            textvariable=deepgram_var,
+            values=deepgram_models,
+            style="App.TCombobox",
         )
         deepgram_combo.pack(fill="x", padx=20)
 
-        label("Модель OpenAI", muted=True).pack(fill="x", padx=20, pady=(12, 2))
+        label("Модель OpenAI").pack(fill="x", padx=20, pady=(12, 2))
         openai_var = tk.StringVar(value=self.settings.openai_model)
         openai_combo = ttk.Combobox(
-            dialog, textvariable=openai_var, values=openai_models
+            dialog,
+            textvariable=openai_var,
+            values=openai_models,
+            style="App.TCombobox",
         )
         openai_combo.pack(fill="x", padx=20)
 
-        label("Модель OpenRouter", muted=True).pack(fill="x", padx=20, pady=(12, 2))
+        label("Модель OpenRouter").pack(fill="x", padx=20, pady=(12, 2))
         openrouter_var = tk.StringVar(value=self.settings.openrouter_model)
         openrouter_combo = ttk.Combobox(
-            dialog, textvariable=openrouter_var, values=openrouter_models
+            dialog,
+            textvariable=openrouter_var,
+            values=openrouter_models,
+            style="App.TCombobox",
         )
         openrouter_combo.pack(fill="x", padx=20)
 
-        label("Ключ OpenRouter API", muted=True).pack(fill="x", padx=20, pady=(12, 2))
+        label("Ключ OpenRouter API").pack(fill="x", padx=20, pady=(12, 2))
         key_var = tk.StringVar(value=self.settings.openrouter_key)
         tk.Entry(
             dialog,
             textvariable=key_var,
             show="•",
-            bg=self.CARD,
-            fg=self.TEXT,
-            insertbackground=self.TEXT,
+            bg=palette["input"],
+            fg=palette["text"],
+            insertbackground=palette["text"],
             relief="flat",
             font=("Consolas", 10),
         ).pack(fill="x", padx=20, ipady=4)
 
         mic_default_label = "<системный по умолчанию>"
-        label("Микрофон (ваш голос в записи)", muted=True).pack(
-            fill="x", padx=20, pady=(12, 2)
-        )
+        label("Микрофон (ваш голос в записи)").pack(fill="x", padx=20, pady=(12, 2))
         mic_names = list_winmm_microphones()
         mic_var = tk.StringVar(
             value=self.settings.mic_device.strip() or mic_default_label
         )
         ttk.Combobox(
-            dialog, textvariable=mic_var, values=[mic_default_label] + mic_names
+            dialog,
+            textvariable=mic_var,
+            values=[mic_default_label] + mic_names,
+            style="App.TCombobox",
         ).pack(fill="x", padx=20)
-        label(
-            "Ключи и настройки сохраняются только в локальном .env (не в git).",
-            muted=True,
-        ).pack(fill="x", padx=20, pady=(6, 4))
+        label("Ключи и настройки сохраняются только в локальном .env (не в git).").pack(
+            fill="x", padx=20, pady=(6, 4)
+        )
 
         models_status = tk.StringVar(
             value=(
@@ -1327,8 +2196,8 @@ class TkUI:
         tk.Label(
             dialog,
             textvariable=models_status,
-            bg=self.BG,
-            fg=self.MUTED2,
+            bg=palette["sidebar"],
+            fg=palette["muted2"],
             font=("Segoe UI", 9),
             anchor="w",
         ).pack(fill="x", padx=20, pady=(2, 4))
@@ -1383,26 +2252,12 @@ class TkUI:
             threading.Thread(target=refresh_worker, daemon=True).start()
             dialog.after(150, poll_refresh)
 
-        refresh_btn = tk.Button(
-            dialog,
-            text="↻ Обновить модели",
-            command=start_refresh,
-            relief="flat",
-            bg=self.CARD,
-            fg=self.MUTED,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-            font=("Segoe UI", 10),
-        )
+        refresh_btn = self._make_button(dialog, "Обновить модели", start_refresh)
         refresh_btn.pack(fill="x", padx=20, pady=(2, 6))
         if not cache:
             dialog.after(300, start_refresh)
 
-        buttons = tk.Frame(dialog, bg=self.BG)
+        buttons = tk.Frame(dialog, bg=palette["sidebar"])
         buttons.pack(fill="x", padx=20, pady=(6, 16), side="bottom")
 
         def save() -> None:
@@ -1433,10 +2288,10 @@ class TkUI:
             text="Сохранить",
             command=save,
             relief="flat",
-            bg=self.ACCENT,
-            fg="#ffffff",
-            activebackground="#3f7ae0",
-            activeforeground="#ffffff",
+            bg=palette["accent"],
+            fg=palette["accent_text"],
+            activebackground=palette["accent"],
+            activeforeground=palette["accent_text"],
             bd=0,
             padx=16,
             pady=6,
@@ -1448,10 +2303,10 @@ class TkUI:
             text="Отмена",
             command=dialog.destroy,
             relief="flat",
-            bg=self.CARD,
-            fg=self.MUTED,
-            activebackground="#1d2436",
-            activeforeground=self.TEXT,
+            bg=palette["button"],
+            fg=palette["text"],
+            activebackground=palette["button_active"],
+            activeforeground=palette["text"],
             bd=0,
             padx=16,
             pady=6,
@@ -1463,20 +2318,26 @@ class TkUI:
     def _on_pause(self) -> None:
         if self.pause_event.is_set():
             self.pause_event.clear()
-            self.pause_btn.configure(text="⏸ Пауза")
+            self._apply_pause_state()
             log.info("ui: resume clicked")
             self.set_status("info", "Продолжаю захват и соединение…")
         else:
             self.pause_event.set()
-            self.pause_btn.configure(text="▶ Продолжить")
+            self._apply_pause_state()
+            self._interim_text = ""
+            self._user_interim_text = ""
             self.interim_var.set("")
+            self.user_interim_var.set("")
             log.info("ui: pause clicked")
             self.set_status("warn", "Пауза: захват остановлен, соединение закроется")
 
     def _on_clear(self) -> None:
         log.info("ui: clear clicked")
         self._blocks.clear()
+        self._interim_text = ""
+        self._user_interim_text = ""
         self.interim_var.set("")
+        self.user_interim_var.set("")
         self._render()
 
     def _on_open_calls(self) -> None:
@@ -1782,6 +2643,7 @@ class TranscriptWriter:
         self.call_info: CallInfo | None = None
         self.failed = False
         self._prepared = False
+        self._renamed: dict[Path, Path] = {}
 
     def start_new_call(self, info: CallInfo | None = None) -> None:
         """Reset for a new call so the next segment creates a fresh file."""
@@ -1820,25 +2682,10 @@ class TranscriptWriter:
             return
         self.started_at = started_at or datetime.now()
         try:
-            stem = build_call_stem(self.started_at, self.call_info)
-            self.path = self.directory / f"{stem}.md"
-            info_lines = ""
-            if self.call_info is not None:
-                if self.call_info.direction:
-                    direction = DIRECTION_HEADER_LABELS.get(
-                        self.call_info.direction, self.call_info.direction
-                    )
-                    info_lines += f"- Направление: {direction}\n"
-                if self.call_info.contact:
-                    info_lines += f"- Контакт: {self.call_info.contact}\n"
-            header = (
-                f"# Транскрипция звонка\n\n"
-                f"- Начало разговора: {self.started_at:%d.%m.%Y %H:%M:%S}\n"
-                f"{info_lines}"
-                f"- Распознавание: Deepgram {self.settings.deepgram_model}\n"
-                f"- Перевод: {self.settings.provider_summary()}\n\n"
+            self.path = unique_call_path(
+                self.directory, self.started_at, self.call_info, ".md"
             )
-            self.path.write_text(header, encoding="utf-8")
+            self.path.write_text(self._header_text(), encoding="utf-8")
             log.info("transcript: file created: %s", self.path)
             self.ui.set_status("info", f"Транскрипция сохраняется в: {self.path}")
         except OSError as exc:
@@ -1849,13 +2696,80 @@ class TranscriptWriter:
                 f"Транскрипция: не удалось создать файл ({exc.__class__.__name__})",
             )
 
-    def write_pair(self, en: str, ru: str) -> None:
-        """Append one recognized caller segment with its translation."""
-        self.ensure_started()
-        if self.failed or self.path is None:
+    def _header_text(self) -> str:
+        """Build the Markdown header for the current call metadata."""
+        assert self.started_at is not None
+        info_lines = ""
+        if self.call_info is not None:
+            if self.call_info.direction:
+                direction = DIRECTION_HEADER_LABELS.get(
+                    self.call_info.direction, self.call_info.direction
+                )
+                info_lines += f"- Направление: {direction}\n"
+            if self.call_info.contact:
+                info_lines += f"- Контакт: {self.call_info.contact}\n"
+        return (
+            f"# Транскрипция звонка\n\n"
+            f"- Начало разговора: {self.started_at:%d.%m.%Y %H:%M:%S}\n"
+            f"{info_lines}"
+            f"- Распознавание: Deepgram {self.settings.deepgram_model}\n"
+            f"- Перевод: {self.settings.provider_summary()}\n\n"
+        )
+
+    def update_call_info(self, info: CallInfo | None) -> None:
+        """Update call metadata, renaming/re-headering an existing transcript."""
+        if info == self.call_info:
+            return
+        self.call_info = info
+        if self.path is None or self.started_at is None or self.failed:
+            return
+        old_path = self.path
+        target = self.directory / f"{build_call_stem(self.started_at, info)}.md"
+        if target != old_path:
+            target = unique_call_path(self.directory, self.started_at, info, ".md")
+        try:
+            content = old_path.read_text(encoding="utf-8") if old_path.exists() else ""
+            marker = "\n- **"
+            position = content.find(marker)
+            body = content[position + 1 :] if position != -1 else ""
+            target.write_text(self._header_text() + body, encoding="utf-8")
+            if target != old_path and old_path.exists():
+                old_path.unlink()
+            if target != old_path:
+                self._renamed[old_path] = target
+            self.path = target
+            log.info("transcript: call info updated, file: %s", self.path)
+            self.ui.set_status("info", f"Транскрипция сохраняется в: {self.path}")
+        except OSError as exc:
+            log.error("transcript: cannot rename/update file: %r", exc)
+            self.ui.set_status(
+                "warn",
+                f"Транскрипция: не удалось обновить имя файла "
+                f"({exc.__class__.__name__})",
+            )
+
+    def _target_path(self, path: Path | None) -> Path | None:
+        """Resolve the file for a segment, keeping late lines in their call."""
+        if path is None:
+            self.ensure_started()
+            return self.path
+        target = self._renamed.get(path, path)
+        if target.exists() or self.path is None:
+            return target
+        return self.path
+
+    def write_pair(self, en: str, ru: str, path: Path | None = None) -> None:
+        """Append one recognized caller segment with its translation.
+
+        `path` binds the line to the file that existed when the segment was
+        recognized, so a translation finishing after the call ended still lands
+        in that call's transcript instead of opening a stray file.
+        """
+        target = self._target_path(path)
+        if self.failed or target is None:
             return
         try:
-            with self.path.open("a", encoding="utf-8") as file:
+            with target.open("a", encoding="utf-8") as file:
                 file.write(f"- **{datetime.now():%H:%M:%S}** {ru}\n  - EN: {en}\n")
             log.info(
                 "transcript: saved segment (%d chars RU, %d chars EN)", len(ru), len(en)
@@ -2720,17 +3634,23 @@ class PassthroughSuppressor:
         return np.asarray(near, dtype=np.float32)
 
 
-def _open_wave_writer(path: Path):
-    """Open a call-recording WAV writer.
+def _open_mp3_writer(path: Path):
+    """Open an MP3 container and stereo encoder for CallRecorder.
 
-    The writer is kept open for the whole call and closed by
+    The encoder is kept open for the whole call and flushed by
     CallRecorder.stop(), so it cannot use a `with` block here.
     """
-    return wave.open(str(path), "wb")
+    if av is None:
+        raise RuntimeError("PyAV is not installed")
+    container = av.open(str(path), mode="w", format="mp3")
+    stream = container.add_stream("mp3", rate=SRC_RATE)
+    stream.layout = "stereo"
+    stream.bit_rate = RECORDING_BITRATE
+    return container, stream
 
 
 class CallRecorder:
-    """Writes a stereo 48 kHz WAV: L = caller loopback, R = user mic after AEC."""
+    """Writes a stereo 48 kHz MP3: L = caller loopback, R = user mic after AEC."""
 
     def __init__(self, directory: Path, ui: ConsoleUI | TkUI) -> None:
         self.directory = Path(directory).expanduser()
@@ -2739,48 +3659,67 @@ class CallRecorder:
         self.started_at: datetime | None = None
         self.info: CallInfo | None = None
         self.failed = False
-        self._wav = None
+        self._container = None
+        self._stream = None
         self._frames = 0
 
     @property
     def active(self) -> bool:
-        return self._wav is not None
+        return self._container is not None
 
     def start(
         self, info: CallInfo | None = None, started_at: datetime | None = None
     ) -> Path | None:
-        if self._wav is not None:
+        if self._container is not None:
             return self.path
         self.failed = False
         self.started_at = started_at or datetime.now()
         self.info = info
         self._frames = 0
+        path: Path | None = None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            stem = build_call_stem(self.started_at, info)
-            path = self.directory / f"{stem}.wav"
-            counter = 2
-            while path.exists():
-                path = self.directory / f"{stem}_{counter}.wav"
-                counter += 1
-            wav_file = _open_wave_writer(path)
-            wav_file.setnchannels(2)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(SRC_RATE)
-            self._wav = wav_file
+            path = unique_call_path(
+                self.directory, self.started_at, info, RECORDING_SUFFIX
+            )
+            # Reserve the file name now: PyAV may create the MP3 lazily on
+            # the first write, so a second recorder started in the same
+            # second would otherwise pick the same path.
+            path.touch(exist_ok=True)
+            container, stream = _open_mp3_writer(path)
+            self._container = container
+            self._stream = stream
             self.path = path
             log.info("record: started %s", path)
             return path
         except Exception as exc:
             self.failed = True
+            self.path = None
             log.exception("record: cannot start recording")
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    log.debug("record: cannot remove partial file", exc_info=True)
             self.ui.set_status(
                 "warn", f"Запись: не удалось создать файл ({exc.__class__.__name__})"
             )
             return None
 
+    def update_info(self, info: CallInfo | None) -> None:
+        """Attach call metadata learned after recording started (applied on stop)."""
+        if info == self.info:
+            return
+        self.info = info
+        if self._container is not None:
+            log.info(
+                "record: call info updated (direction=%s, contact=%s)",
+                info.direction if info else None,
+                info.contact if info else None,
+            )
+
     def write(self, left: np.ndarray, right: np.ndarray) -> None:
-        if self._wav is None or self.failed:
+        if self._container is None or self._stream is None or self.failed:
             return
         try:
             count = min(len(left), len(right))
@@ -2788,10 +3727,14 @@ class CallRecorder:
                 return
             left_i = np.rint(np.clip(left[:count], -1.0, 1.0) * 32767.0).astype("<i2")
             right_i = np.rint(np.clip(right[:count], -1.0, 1.0) * 32767.0).astype("<i2")
-            stereo = np.empty(count * 2, dtype="<i2")
-            stereo[0::2] = left_i
-            stereo[1::2] = right_i
-            self._wav.writeframes(stereo.tobytes())
+            stereo = np.empty((count, 2), dtype="<i2")
+            stereo[:, 0] = left_i
+            stereo[:, 1] = right_i
+            frame = av.AudioFrame(format="s16", layout="stereo", samples=count)
+            frame.rate = SRC_RATE
+            frame.planes[0].update(stereo.tobytes())
+            for packet in self._stream.encode(frame):
+                self._container.mux(packet)
             self._frames += count
         except Exception as exc:
             self.failed = True
@@ -2801,15 +3744,44 @@ class CallRecorder:
             )
             self.stop()
 
+    def _rename_with_info(self, path: Path | None) -> Path | None:
+        """Rename the finished recording if call metadata arrived mid-call."""
+        if path is None or self.started_at is None:
+            return path
+        if path.stem == build_call_stem(self.started_at, self.info):
+            return path
+        target = unique_call_path(
+            self.directory, self.started_at, self.info, RECORDING_SUFFIX
+        )
+        try:
+            path.rename(target)
+        except OSError as exc:
+            log.error("record: cannot rename %s: %r", path, exc)
+            return path
+        log.info("record: renamed %s -> %s", path.name, target.name)
+        self.path = target
+        return target
+
     def stop(self) -> Path | None:
-        wav_file = self._wav
-        self._wav = None
+        container = self._container
+        stream = self._stream
+        self._container = None
+        self._stream = None
         path = self.path
-        if wav_file is not None:
+        if container is not None:
             try:
-                wav_file.close()
+                if stream is not None:
+                    for packet in stream.encode(None):
+                        container.mux(packet)
+            except Exception:
+                self.failed = True
+                log.exception("record: cannot flush MP3 encoder")
+            try:
+                container.close()
             except Exception:
                 log.debug("record: close failed", exc_info=True)
+            path = self._rename_with_info(path)
+            self.path = path
             duration = self._frames / SRC_RATE
             log.info(
                 "record: stopped %s (%.1f s, %d frames)", path, duration, self._frames
@@ -2818,7 +3790,7 @@ class CallRecorder:
 
 
 class RecordingController:
-    """Coordinates call detection, manual toggle, mic, AEC and WAV recording.
+    """Coordinates call detection, manual toggle, mic, AEC and MP3 recording.
 
     A "session" runs while the caller is audible: recording plus both Deepgram
     streams. The session starts automatically when loopback speech is detected
@@ -2865,6 +3837,9 @@ class RecordingController:
         self.pending_preroll: list[bytes] = []  # 16 kHz PCM handed to the streams
         self._vad_hits = 0
         self._vad_active = False
+        self._vad_blocked = False
+        self._quiet_since: float | None = None
+        self._idle_stopped = False
         self._last_sound = 0.0
         self._idle_reported = 0
         ui.record_toggle_callback = self.toggle_manual
@@ -2879,29 +3854,50 @@ class RecordingController:
 
     def _desired_info(self) -> CallInfo | None:
         with self._lock:
+            auto_info = self._auto_info if self._auto_active else None
             if self._manual:
-                return CallInfo()
-            if self._vad_active:
-                # Speech heard: restart even after an auto-stop (new session).
-                if self._auto_active and self._auto_info:
-                    return self._auto_info
-                return CallInfo()
+                return auto_info or CallInfo()
             if self._auto_active and not self._auto_suppressed:
-                return self._auto_info or CallInfo()
+                if self._idle_stopped and not self._vad_active:
+                    return None
+                return auto_info or CallInfo()
+            if self._vad_active and not self._vad_blocked:
+                if self._auto_active and self._auto_suppressed:
+                    return None
+                return auto_info or CallInfo()
             return None
 
     def set_auto_call(self, info: CallInfo) -> None:
         with self._lock:
-            if self._auto_active and self._auto_info == info:
-                return
-            self._auto_active = True
-            self._auto_info = info
-            self._auto_suppressed = False
-        log.info(
-            "record: call detected (direction=%s, contact=%s)",
-            info.direction,
-            info.contact,
-        )
+            if self._auto_active:
+                merged = merge_call_info(self._auto_info, info) or info
+                if merged == self._auto_info:
+                    return
+                self._auto_info = merged
+                info = merged
+                updated = True
+            else:
+                self._auto_active = True
+                self._auto_info = info
+                self._auto_suppressed = False
+                self._idle_stopped = False
+                self._vad_blocked = False
+                self._quiet_since = None
+                updated = False
+            if self._recording:
+                self.recorder.update_info(info)
+        if updated:
+            log.info(
+                "record: call info updated (direction=%s, contact=%s)",
+                info.direction,
+                info.contact,
+            )
+        else:
+            log.info(
+                "record: call detected (direction=%s, contact=%s)",
+                info.direction,
+                info.contact,
+            )
 
     def clear_auto_call(self) -> None:
         with self._lock:
@@ -2910,25 +3906,49 @@ class RecordingController:
             self._auto_active = False
             self._auto_info = None
             self._auto_suppressed = False
+            self._idle_stopped = False
+            self._vad_active = False
+            self._vad_hits = 0
+            self._vad_blocked = True
+            self._quiet_since = None
         log.info("record: call ended")
 
     def toggle_manual(self) -> None:
         with self._lock:
-            desired = self._desired_info() is not None
-            if desired:
+            active = self._desired_info() is not None
+            if active:
                 self._manual = False
                 if self._auto_active:
                     self._auto_suppressed = True
+                self._vad_active = False
+                self._idle_stopped = False
+                self._vad_blocked = True
+                self._quiet_since = None
             else:
                 self._manual = True
             manual = self._manual
         log.info(
-            "record: manual toggle -> recording=%s (manual=%s)",
-            not desired,
+            "record: manual toggle -> requested=%s (manual=%s)",
+            not active,
             manual,
         )
-        if desired:
+        if active:
             self.ui.set_status("info", "Запись: остановка…")
+
+    def on_capture_paused(self) -> None:
+        """Stop the current session while capture is paused (audio thread only).
+
+        Pause freezes audio chunks, so without this the recorder and the idle
+        auto-stop would stay active forever (seen in the 30.12 test call log).
+        """
+        with self._lock:
+            self._vad_hits = 0
+            if not self._recording:
+                return
+            self._manual = False
+            self._vad_active = False
+            self._idle_stopped = True
+        self._stop_recording()
 
     def on_tick(self, left_mono: np.ndarray) -> None:
         """Called from the audio worker: detect the session and process one chunk."""
@@ -2944,11 +3964,25 @@ class RecordingController:
                 self._preroll.append(np.asarray(left_mono))
                 if peak_db > SPEECH_START_DB:
                     self._vad_hits += 1
+                    self._quiet_since = None
                 else:
                     self._vad_hits = 0
-                if self._vad_hits >= SPEECH_START_CHUNKS:
+                    if self._quiet_since is None:
+                        self._quiet_since = now
+                    if (
+                        self._vad_blocked
+                        and now - self._quiet_since >= VAD_REARM_SECONDS
+                    ):
+                        self._vad_blocked = False
+                suppressed = self._auto_active and self._auto_suppressed
+                if (
+                    self._vad_hits >= SPEECH_START_CHUNKS
+                    and not self._vad_blocked
+                    and not suppressed
+                ):
                     self._vad_hits = 0
                     self._vad_active = True
+                    self._idle_stopped = False
                     log.info(
                         "session: caller audio detected (%.1f dB peak) -> session start",
                         peak_db,
@@ -2967,8 +4001,8 @@ class RecordingController:
                     )
                     self._manual = False
                     self._vad_active = False
-                    if self._auto_active:
-                        self._auto_suppressed = True
+                    self._vad_hits = 0
+                    self._idle_stopped = True
                 elif silent_for >= 15 and int(silent_for) // 15 > self._idle_reported:
                     self._idle_reported = int(silent_for) // 15
                     remaining = max(0, int(self.idle_stop_seconds - silent_for))
@@ -3105,6 +4139,7 @@ class RecordingController:
             self._suppressor = None
             self._vad_active = False
             self._vad_hits = 0
+            self._quiet_since = None
             self._preroll.clear()
             self.pending_preroll = []
         path = self.recorder.stop()
@@ -3126,6 +4161,8 @@ class RecordingController:
             self._auto_active = False
             self._auto_info = None
             self._auto_suppressed = False
+            self._idle_stopped = False
+            self._vad_active = False
             recording = self._recording
             mic = self._mic
             if recording:
@@ -3160,7 +4197,60 @@ ACTIVE_CALL_ID_MARKERS = (
     "callduration",
     "call_duration",
     "activespeaker",
+    # XAML names from Phone Link (Microsoft.YourPhone resources.pri).
+    "keypadendcall",
+    "callingviewmaingrid",
+    "activecallbanner",
+    "minicallcontact",
+    "callingscreen",
 )
+CONTACT_ID_KEYS = (
+    "callername",
+    "contactname",
+    "contactdisplayname",
+    "displayname",
+    "calleedisplayname",
+    "callingtextblock",
+    "participantname",
+)
+CALL_WALK_MAX_DEPTH = 16
+CALL_WALK_MAX_CONTROLS = 2500
+_CUE_ID_KEYS = (
+    "call",
+    "caller",
+    "contact",
+    "name",
+    "mute",
+    "end",
+    "hang",
+    "duration",
+    "timer",
+    "speaker",
+    "display",
+    "participant",
+)
+_NOT_CONTACT_NAMES = {
+    "вызов",
+    "вызовы",
+    "звонок",
+    "calling",
+    "call",
+    "end call",
+    "завершить вызов",
+    "завершить звонок",
+    "исходящий",
+    "входящий",
+    "пропущенный",
+    "incoming",
+    "outgoing",
+    "missed",
+}
+_DURATION_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+_BIDI_STRIP = dict.fromkeys(
+    map(ord, "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"),
+    None,
+)
+_HISTORY_DATE_RE = re.compile(r"(\d{1,2})\.(\d{1,2})\.(\d{4})\D+(\d{1,2}):(\d{2})")
 
 
 def parse_history_item_name(name: str) -> CallInfo | None:
@@ -3188,16 +4278,54 @@ def parse_history_item_name(name: str) -> CallInfo | None:
     return CallInfo(direction=direction, contact=contact)
 
 
-def has_active_call_marker(entries: list[tuple[str, str]]) -> bool:
-    """Return True if any (automation_id, name) pair indicates an active call."""
+def find_active_call_marker(entries: list[tuple[str, str]]) -> str | None:
+    """Return the first active-call marker found in (automation_id, name) pairs."""
     for automation_id, name in entries:
         aid = (automation_id or "").lower()
         text = (name or "").lower()
-        if any(marker in aid for marker in ACTIVE_CALL_ID_MARKERS):
-            return True
-        if any(marker in text for marker in ACTIVE_CALL_TEXT_MARKERS):
-            return True
-    return False
+        for marker in ACTIVE_CALL_ID_MARKERS:
+            if marker in aid:
+                return f"id:{marker}"
+        for marker in ACTIVE_CALL_TEXT_MARKERS:
+            if marker in text:
+                return f"text:{marker}"
+    return None
+
+
+def has_active_call_marker(entries: list[tuple[str, str]]) -> bool:
+    """Return True if any (automation_id, name) pair indicates an active call."""
+    return find_active_call_marker(entries) is not None
+
+
+def parse_history_datetime(name: str) -> datetime | None:
+    """Extract the date/time from a Phone Link history item name, if present."""
+    cleaned = (name or "").translate(_BIDI_STRIP)
+    match = _HISTORY_DATE_RE.search(cleaned)
+    if match is None:
+        return None
+    day, month, year, hour, minute = (int(group) for group in match.groups())
+    try:
+        return datetime(year, month, day, hour, minute)
+    except ValueError:
+        return None
+
+
+def history_entry_is_fresh(
+    name: str,
+    now: datetime | None = None,
+    max_age_seconds: float = HISTORY_FRESH_SECONDS,
+) -> bool:
+    """Return False when the history item is clearly older than max_age_seconds.
+
+    Items without a parseable date are accepted (the UI format may vary). This
+    avoids copying the contact of yesterday's call into today's file name when
+    Phone Link has not added the active call to its history yet.
+    """
+    stamp = parse_history_datetime(name)
+    if stamp is None:
+        return True
+    current = now or datetime.now()
+    return abs((current - stamp).total_seconds()) <= max_age_seconds
 
 
 def _uia_attr(control, attribute: str) -> str:
@@ -3218,8 +4346,17 @@ def _uia_children(control) -> list:
         return []
 
 
-def _walk_uia_controls(root, max_depth: int = 10, max_controls: int = 600):
-    """Yield (automation_id, name) pairs for a UI Automation subtree."""
+def _walk_uia_controls(
+    root,
+    max_depth: int = CALL_WALK_MAX_DEPTH,
+    max_controls: int = CALL_WALK_MAX_CONTROLS,
+):
+    """Yield (automation_id, name) pairs for a UI Automation subtree.
+
+    The real Phone Link tree has about 1000 controls and depth 12+, so the
+    limits are deliberately above that (previously depth 10 / 600 controls
+    cut off the active-call view and broke auto-detection).
+    """
     stack = [(root, 0)]
     seen = 0
     while stack and seen < max_controls:
@@ -3232,8 +4369,10 @@ def _walk_uia_controls(root, max_depth: int = 10, max_controls: int = 600):
             stack.append((child, depth + 1))
 
 
-def read_latest_history_entry(main_window) -> CallInfo | None:
-    """Read the newest call-history item (contact + direction) from Phone Link."""
+def read_latest_history_entry(
+    main_window, now: datetime | None = None
+) -> CallInfo | None:
+    """Read the newest fresh call-history item (contact + direction)."""
     try:
         history = main_window.ListControl(AutomationId="CallHistory")
         if not history.Exists(0):
@@ -3242,16 +4381,61 @@ def read_latest_history_entry(main_window) -> CallInfo | None:
             for item in _uia_children(group):
                 if _uia_attr(item, "ControlTypeName") != "ListItemControl":
                     continue
-                parsed = parse_history_item_name(_uia_attr(item, "Name"))
-                if parsed is not None:
-                    return parsed
+                name = _uia_attr(item, "Name")
+                parsed = parse_history_item_name(name)
+                if parsed is None:
+                    continue
+                if not history_entry_is_fresh(name, now):
+                    log.debug("callwatch: skipping stale history item %r", name)
+                    continue
+                return parsed
     except Exception:
         log.debug("callwatch: cannot read call history", exc_info=True)
     return None
 
 
-def detect_active_phone_call(auto) -> CallInfo | None:
-    """Detect an active Phone Link call using the UI Automation tree."""
+def _is_probable_contact(value: str) -> bool:
+    """Filter out UI labels, timers and history-item text from contact cues."""
+    text = (value or "").strip()
+    if not text or text.lower() in _NOT_CONTACT_NAMES:
+        return False
+    if _DURATION_RE.match(text):
+        return False
+    return parse_history_item_name(text) is None
+
+
+def _collect_call_cues(
+    entries: list[tuple[str, str]], limit: int = 40
+) -> list[tuple[str, str]]:
+    """Pick UI Automation entries useful for diagnosing call detection."""
+    cues: list[tuple[str, str]] = []
+    for automation_id, name in entries:
+        aid = (automation_id or "").lower()
+        if not aid and not name:
+            continue
+        if any(key in aid for key in _CUE_ID_KEYS) or (
+            name and any(key in name.lower() for key in ("вызов", "звонк", "call"))
+        ):
+            cue = (automation_id, name)
+            if cue not in cues:
+                cues.append(cue)
+            if len(cues) >= limit:
+                break
+    return cues
+
+
+def detect_active_phone_call(
+    auto, diagnostics: dict | None = None, now: datetime | None = None
+) -> CallInfo | None:
+    """Detect an active Phone Link call using the UI Automation tree.
+
+    Fills `diagnostics` (when provided) with window/marker details for logs.
+    """
+    diag = diagnostics if diagnostics is not None else {}
+    diag.clear()
+    diag.update(
+        window_found=False, pid=None, windows=0, controls=0, marker=None, cues=[]
+    )
     try:
         windows = auto.GetRootControl().GetChildren()
     except Exception:
@@ -3264,22 +4448,31 @@ def detect_active_phone_call(auto) -> CallInfo | None:
             break
     if main is None:
         return None
+    diag["window_found"] = True
     pid = _uia_attr(main, "ProcessId")
     if not pid:
         return None
+    diag["pid"] = pid
     phone_windows = [w for w in windows if _uia_attr(w, "ProcessId") == pid]
+    diag["windows"] = len(phone_windows)
     entries: list[tuple[str, str]] = []
     window_titles = [_uia_attr(w, "Name") for w in phone_windows]
     for window in phone_windows:
         entries.extend(_walk_uia_controls(window))
-    if not has_active_call_marker(entries):
+    diag["controls"] = len(entries)
+    marker = find_active_call_marker(entries)
+    if marker is None:
         return None
-    fallback = read_latest_history_entry(main) or CallInfo()
+    diag["marker"] = marker
+    diag["cues"] = _collect_call_cues(entries)
+    fallback = read_latest_history_entry(main, now=now) or CallInfo()
     direction = fallback.direction
     contact = fallback.contact
     explicit_direction: str | None = None
     explicit_contact: str | None = None
     for automation_id, name in entries:
+        if parse_history_item_name(name) is not None:
+            continue  # call-history rows describe past calls, not the active one
         lowered = name.lower()
         if "входящ" in lowered or "incoming call" in lowered:
             explicit_direction = "incoming"
@@ -3287,11 +4480,13 @@ def detect_active_phone_call(auto) -> CallInfo | None:
             explicit_direction = "outgoing"
         aid = automation_id.lower()
         if (
-            name
+            explicit_contact is None
+            and name
             and "calllogsdisplayname" not in aid
-            and any(key in aid for key in ("callername", "contactname", "displayname"))
+            and any(key in aid for key in CONTACT_ID_KEYS)
+            and _is_probable_contact(name)
         ):
-            explicit_contact = name
+            explicit_contact = name.strip()
     if explicit_direction is not None:
         direction = explicit_direction
     if explicit_contact:
@@ -3309,9 +4504,14 @@ def detect_active_phone_call(auto) -> CallInfo | None:
 
 
 class PhoneLinkWatcher:
-    """Background poller turning Phone Link active-call state into callbacks."""
+    """Background poller turning Phone Link active-call state into callbacks.
+
+    Ending a call is debounced over `END_DEBOUNCE_POLLS` consecutive empty
+    polls, so a single transient UIA read failure does not cut the recording.
+    """
 
     POLL_INTERVAL_S = 2.0
+    END_DEBOUNCE_POLLS = 2
 
     def __init__(self, on_change, stop: threading.Event) -> None:
         self.on_change = on_change
@@ -3326,6 +4526,12 @@ class PhoneLinkWatcher:
     def join(self, timeout: float | None = None) -> None:
         self._thread.join(timeout=timeout)
 
+    def _emit(self, info: CallInfo | None) -> None:
+        try:
+            self.on_change(info)
+        except Exception:
+            log.exception("callwatch: callback failed")
+
     def _run(self) -> None:
         try:
             import uiautomation as auto
@@ -3338,33 +4544,86 @@ class PhoneLinkWatcher:
             auto.SetGlobalSearchTimeout(0.5)
         except Exception:
             log.debug("callwatch: cannot configure uiautomation", exc_info=True)
+        log.info("callwatch: started (poll every %.1fs)", self.POLL_INTERVAL_S)
         last_active = False
         last_info: CallInfo | None = None
+        empty_polls = 0
         failures = 0
+        polls = 0
         while not self.stop.is_set():
+            polls += 1
+            diagnostics: dict = {}
             info: CallInfo | None = None
             try:
-                info = detect_active_phone_call(auto)
+                info = detect_active_phone_call(auto, diagnostics=diagnostics)
+                if failures:
+                    log.info("callwatch: polling recovered after %d failures", failures)
                 failures = 0
             except Exception:
                 failures += 1
                 if failures in (1, 10):
                     log.debug("callwatch: poll failed", exc_info=True)
                 info = None
-            active = info is not None
-            if active != last_active or (active and info != last_info):
+            if polls == 1:
                 log.info(
-                    "callwatch: active=%s direction=%s contact=%s",
-                    active,
-                    info.direction if info else None,
-                    info.contact if info else None,
+                    "callwatch: first poll: window_found=%s pid=%s windows=%s "
+                    "controls=%s marker=%s",
+                    diagnostics.get("window_found"),
+                    diagnostics.get("pid"),
+                    diagnostics.get("windows"),
+                    diagnostics.get("controls"),
+                    diagnostics.get("marker"),
                 )
-                last_active = active
-                last_info = info
-                try:
-                    self.on_change(info)
-                except Exception:
-                    log.exception("callwatch: callback failed")
+            elif not last_active and polls % 30 == 0:
+                log.debug(
+                    "callwatch: idle poll: window_found=%s controls=%s marker=%s",
+                    diagnostics.get("window_found"),
+                    diagnostics.get("controls"),
+                    diagnostics.get("marker"),
+                )
+            if info is not None:
+                empty_polls = 0
+                if not last_active:
+                    last_active = True
+                    last_info = info
+                    log.info(
+                        "callwatch: call active: direction=%s contact=%s "
+                        "(windows=%s controls=%s marker=%s)",
+                        info.direction,
+                        info.contact,
+                        diagnostics.get("windows"),
+                        diagnostics.get("controls"),
+                        diagnostics.get("marker"),
+                    )
+                    for cue_id, cue_name in diagnostics.get("cues", []):
+                        log.info("callwatch: cue id=%r name=%r", cue_id, cue_name)
+                    self._emit(info)
+                elif last_info is not None:
+                    merged = merge_call_info(last_info, info) or info
+                    if merged != last_info:
+                        last_info = merged
+                        log.info(
+                            "callwatch: call info updated: direction=%s contact=%s",
+                            merged.direction,
+                            merged.contact,
+                        )
+                        self._emit(merged)
+            elif last_active:
+                empty_polls += 1
+                log.info(
+                    "callwatch: no active-call markers (%d/%d): window_found=%s "
+                    "controls=%s",
+                    empty_polls,
+                    self.END_DEBOUNCE_POLLS,
+                    diagnostics.get("window_found"),
+                    diagnostics.get("controls"),
+                )
+                if empty_polls >= self.END_DEBOUNCE_POLLS:
+                    last_active = False
+                    last_info = None
+                    empty_polls = 0
+                    log.info("callwatch: call ended")
+                    self._emit(None)
             self.stop.wait(self.POLL_INTERVAL_S)
 
 
@@ -3512,6 +4771,11 @@ def audio_thread_worker(
                 next_tick = max(next_tick + CHUNK_MS / 1000.0, now)
                 if pause.is_set():
                     capture.drain()  # drop buffered chunks while paused
+                    if recording_controller is not None:
+                        try:
+                            recording_controller.on_capture_paused()
+                        except Exception:
+                            log.exception("record: pause handling failed")
                     last_batch = time.monotonic()
                     continue
                 batch = capture.drain()
@@ -3650,23 +4914,24 @@ async def run_pipeline(
 
     async def translation_worker() -> None:
         while True:
-            en = await translation_q.get()
+            en, target_path = await translation_q.get()
             try:
                 ru = await translator.translate(en)
                 if ru is not None:
                     ui.set_last_ru(ru)
-                    writer.write_pair(en, ru)
+                    writer.write_pair(en, ru, path=target_path)
                 else:
                     ui.set_last_ru("⚠ перевод недоступен — см. статус")
                     if translator.fatal_error:
-                        writer.write_pair(en, "⚠ перевод недоступен")
+                        writer.write_pair(en, "⚠ перевод недоступен", path=target_path)
             finally:
                 translation_q.task_done()
 
     def on_final(transcript: str) -> None:
         writer.ensure_started()
+        target_path = writer.path
         ui.add_final(transcript)
-        translation_q.put_nowait(transcript)
+        translation_q.put_nowait((transcript, target_path))
 
     def on_user_final(text: str) -> None:
         writer.write_user(text)
@@ -3694,6 +4959,11 @@ async def run_pipeline(
     recording_controller: RecordingController | None = None
     watcher: PhoneLinkWatcher | None = None
     deepgram_task: asyncio.Task | None = None
+    call_active = False
+    session_info: CallInfo | None = None
+    # True once the writer's current file belongs to a session/call that has
+    # already ended; the next session or call must start a fresh file.
+    transcript_stale = False
 
     def on_user_audio(data: bytes) -> None:
         def _put() -> None:
@@ -3709,6 +4979,12 @@ async def run_pipeline(
 
     def _session_streams_on() -> None:
         """Start both Deepgram streams for a call session (loop thread only)."""
+        nonlocal transcript_stale
+        if not call_active and writer.path is not None:
+            # Previous VAD session ended without a Phone Link call event:
+            # its transcript is closed, start a fresh file for this session.
+            writer.start_new_call(None)
+        transcript_stale = False
         preroll: list[bytes] = []
         if recording_controller is not None:
             preroll = list(recording_controller.pending_preroll)
@@ -3729,6 +5005,9 @@ async def run_pipeline(
 
     def _session_streams_off() -> None:
         """Close both Deepgram streams (loop thread only)."""
+        nonlocal transcript_stale
+        if not call_active and writer.path is not None:
+            transcript_stale = True
         caller_runner.request_stop()
         user_runner.request_stop()
         log.info("session: streams stop requested")
@@ -3769,19 +5048,53 @@ async def run_pipeline(
         )
 
         def on_call_change(info: CallInfo | None) -> None:
+            nonlocal call_active, session_info, transcript_stale
             if info is not None:
+                if call_active:
+                    merged = merge_call_info(session_info, info) or info
+                    if merged == session_info:
+                        return
+                    session_info = merged
+                    log.info(
+                        "call updated: direction=%s contact=%s",
+                        merged.direction,
+                        merged.contact,
+                    )
+                    writer.update_call_info(merged)
+                    recording_controller.set_auto_call(merged)
+                    if hasattr(ui, "set_call_info"):
+                        ui.set_call_info(merged)
+                    return
+                call_active = True
+                session_info = info
                 log.info(
                     "call detected: direction=%s contact=%s",
                     info.direction,
                     info.contact,
                 )
-                writer.start_new_call(info)
+                if writer.path is not None and not transcript_stale:
+                    # VAD started the session before Phone Link reported the
+                    # call: update the existing transcript in place.
+                    writer.update_call_info(info)
+                else:
+                    writer.start_new_call(info)
+                transcript_stale = False
                 recording_controller.set_auto_call(info)
+                if hasattr(ui, "set_call_info"):
+                    ui.set_call_info(info)
                 name = info.contact or "контакт не определён"
                 ui.set_status("info", f"Обнаружен звонок: {name}")
             else:
+                if not call_active:
+                    return
                 log.info("call ended")
+                call_active = False
+                session_info = None
+                if writer.path is not None:
+                    transcript_stale = True
                 recording_controller.clear_auto_call()
+                if hasattr(ui, "set_call_info"):
+                    ui.set_call_info(None)
 
         watcher = PhoneLinkWatcher(on_call_change, stop)
         watcher.start()
